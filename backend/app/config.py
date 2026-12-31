@@ -35,11 +35,14 @@ class Settings(BaseSettings):
     api_host: str = "0.0.0.0"
     api_port: int = 8000
     cors_origins: str = "*"
+    api_auth_token: str = ""
+    embedded_worker: bool = False
+    allowed_ingest_dirs: str = ""
 
     # Creator Identity
     twitch_channel: str = "hlbk_24k"
     twitch_url: str = "https://twitch.tv/hlbk_24k"
-    brand_watermark: str = "HLBK"
+    brand_watermark: str = "HLBK_24K"
     mandatory_short_cta: str = "LIVE ON TWITCH: hlbk_24k"
 
     # Database & Queue

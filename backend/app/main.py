@@ -43,10 +43,33 @@ from app.worker import run_once
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    import threading
+    import time
+
     settings = get_settings()
     settings.ensure_directories()
     init_db()
-    yield
+
+    stop_event = threading.Event()
+    worker_thread = None
+    if settings.embedded_worker:
+        def _loop():
+            while not stop_event.is_set():
+                try:
+                    if not run_once("embedded-worker"):
+                        stop_event.wait(3.0)
+                except Exception:
+                    stop_event.wait(5.0)
+
+        worker_thread = threading.Thread(target=_loop, daemon=True)
+        worker_thread.start()
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if worker_thread is not None:
+            worker_thread.join(timeout=2.0)
 
 
 app = FastAPI(
@@ -170,16 +193,38 @@ def list_streams(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     ]
 
 
+def _validate_safe_media_path(raw_path: str) -> Path:
+    """Prevent path traversal and arbitrary filesystem reads."""
+    candidate = Path(raw_path).resolve()
+    allowed_roots = [
+        Path(settings.storage_root).resolve(),
+        Path(settings.temp_dir).resolve(),
+        Path("./data").resolve(),
+        Path("./data_test").resolve(),
+    ]
+    for extra in settings.allowed_ingest_dirs.split(","):
+        if extra.strip():
+            allowed_roots.append(Path(extra.strip()).resolve())
+
+    if not any(candidate == root or root in candidate.parents for root in allowed_roots):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: source_path must be inside configured storage or allowed ingest directories",
+        )
+    if not candidate.exists() or not candidate.is_file():
+        raise HTTPException(status_code=400, detail="Source video not found")
+    return candidate
+
+
 @app.post("/api/streams/ingest")
 def ingest_stream(req: StreamIngestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    if not Path(req.source_path).exists():
-        raise HTTPException(status_code=400, detail=f"Source video not found: {req.source_path}")
+    safe_path = _validate_safe_media_path(req.source_path)
 
     stream = StreamSession(
-        title=req.title,
-        game_title=req.game_title,
+        title=req.title[:256],
+        game_title=req.game_title[:128],
         source_type=req.source_type,
-        source_path=req.source_path,
+        source_path=str(safe_path),
         status="ingested",
     )
     db.add(stream)
@@ -201,6 +246,9 @@ def ingest_stream(req: StreamIngestRequest, db: Session = Depends(get_db)) -> di
     return {"stream_id": stream.id, "job_id": job_id, "status": stream.status}
 
 
+_ALLOWED_VIDEO_EXTS = {".mp4", ".mkv", ".flv", ".mov", ".avi", ".webm"}
+
+
 @app.post("/api/streams/upload")
 async def upload_stream_file(
     file: UploadFile = File(...),
@@ -208,7 +256,11 @@ async def upload_stream_file(
     game_title: str = Form("Unknown Game"),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    dest = Path(settings.storage_root) / "streams" / (file.filename or "upload.mp4")
+    raw_name = Path(file.filename or "upload.mp4").name  # Strip any directory traversal
+    ext = Path(raw_name).suffix.lower() or ".mp4"
+    if ext not in _ALLOWED_VIDEO_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported video format: {ext}")
+    dest = Path(settings.storage_root) / "streams" / raw_name
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.open("wb") as f:
         while chunk := await file.read(1024 * 1024):
@@ -257,13 +309,12 @@ def rtmp_record_done_webhook(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Webhook called by nginx-rtmp on_record_done to auto-ingest finished live streams."""
-    if not Path(path).exists():
-        raise HTTPException(status_code=400, detail=f"Recorded file not found: {path}")
+    safe_path = _validate_safe_media_path(path)
     stream = StreamSession(
-        title=f"Live Stream ({name})",
+        title=f"Live Stream ({name[:64]})",
         game_title="Live Gameplay",
         source_type="rtmp_live",
-        source_path=path,
+        source_path=str(safe_path),
         status="ingested",
     )
     db.add(stream)
@@ -459,13 +510,19 @@ async def streaming_status() -> dict[str, Any]:
 @app.post("/api/streaming/obs/start")
 async def obs_start() -> dict[str, Any]:
     obs = OBSController()
-    return await obs.start_stream()
+    try:
+        return await obs.start_stream()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"OBS unavailable: {exc}")
 
 
 @app.post("/api/streaming/obs/stop")
 async def obs_stop() -> dict[str, Any]:
     obs = OBSController()
-    return await obs.stop_stream()
+    try:
+        return await obs.stop_stream()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"OBS unavailable: {exc}")
 
 
 @app.post("/api/settings")
@@ -515,19 +572,31 @@ def get_logs(level: str | None = None, db: Session = Depends(get_db)) -> list[di
     ]
 
 
-_OAUTH_STATES: set[str] = set()
+_OAUTH_STATES: dict[str, float] = {}
+_OAUTH_STATE_TTL_SEC = 600.0
+
+
+def _prune_oauth_states() -> None:
+    import time
+
+    now = time.time()
+    expired = [k for k, ts in _OAUTH_STATES.items() if now - ts > _OAUTH_STATE_TTL_SEC]
+    for k in expired:
+        _OAUTH_STATES.pop(k, None)
 
 
 @app.get("/api/auth/twitch/login")
 def twitch_oauth_login() -> dict[str, str]:
-    """Generate a Twitch OAuth2 authorization URL with CSRF state."""
+    """Generate a Twitch OAuth2 authorization URL with TTL-bounded CSRF state."""
     import secrets
+    import time
 
+    _prune_oauth_states()
     twitch = TwitchClient()
     if not settings.twitch_client_id:
         raise HTTPException(status_code=400, detail="TWITCH_CLIENT_ID is not configured in .env")
     state = secrets.token_urlsafe(24)
-    _OAUTH_STATES.add(state)
+    _OAUTH_STATES[state] = time.time()
     return {
         "authorize_url": twitch.get_authorize_url(state),
         "redirect_uri": settings.twitch_redirect_uri,
@@ -542,11 +611,12 @@ async def twitch_oauth_callback(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Twitch OAuth2 redirect URI callback endpoint."""
+    _prune_oauth_states()
     if error:
         raise HTTPException(status_code=400, detail=f"Twitch OAuth error: {error}")
     if not state or state not in _OAUTH_STATES:
         raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
-    _OAUTH_STATES.discard(state)
+    _OAUTH_STATES.pop(state, None)
     if not code:
         raise HTTPException(status_code=400, detail="Missing authorization code")
 

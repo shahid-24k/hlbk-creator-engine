@@ -1,5 +1,9 @@
-# Render Blueprint for HLBK Creator Engine (Backend API + Background Worker)
-# Pair with Supabase (PostgreSQL) and Cloudflare Pages (Frontend).
+# Render Blueprint for HLBK Creator Engine (100% Free Tier — no paid worker plan)
+# Note: Render Free Web Services spin down after 15m idle and have ephemeral local disk.
+# - Database state is persisted in Supabase (PostgreSQL).
+# - EMBEDDED_WORKER=true runs the queue worker inside the web container when awake.
+# - Pair with .github/workflows/cloud-worker-cron.yml to wake & sync Twitch VODs periodically.
+# - For 24/7 always-on RTMP multistreaming, use deploy/docker-compose.yml on a free-tier VM.
 services:
   - type: web
     name: hlbk-creator-engine-api
@@ -15,6 +19,8 @@ services:
         value: "true"
       - key: PUBLISHING_MODE
         value: approval
+      - key: EMBEDDED_WORKER
+        value: "true"
       - key: TWITCH_CHANNEL
         value: hlbk_24k
       - key: TWITCH_URL
@@ -28,35 +34,6 @@ services:
       - key: TWITCH_CLIENT_SECRET
         sync: false
       - key: TWITCH_REDIRECT_URI
-        sync: false
-      - key: YOUTUBE_CLIENT_ID
-        sync: false
-      - key: YOUTUBE_CLIENT_SECRET
-        sync: false
-      - key: YOUTUBE_REFRESH_TOKEN
-        sync: false
-
-  - type: worker
-    name: hlbk-creator-engine-worker
-    runtime: docker
-    dockerfilePath: ./deploy/Dockerfile.backend
-    dockerContext: .
-    dockerCommand: python -m app.worker
-    plan: starter
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: DEV_SAFE_MODE
-        value: "true"
-      - key: PUBLISHING_MODE
-        value: approval
-      - key: TWITCH_CHANNEL
-        value: hlbk_24k
-      - key: DATABASE_URL
-        sync: false
-      - key: TWITCH_CLIENT_ID
-        sync: false
-      - key: TWITCH_CLIENT_SECRET
         sync: false
       - key: YOUTUBE_CLIENT_ID
         sync: false

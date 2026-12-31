@@ -95,18 +95,20 @@ def render_short_9_16(
     overlay_png = Path(settings.temp_dir) / f"overlay_{out_file.stem}.png"
     create_short_overlay_png(overlay_png, event_label=event_label, game_title=game_title)
 
+    fade_out_st = max(0.3, duration - 0.3)
     # HUD-safe 9:16 layout: preserves 100% of 16:9 gameplay width (1080x608) centered over
     # a darkened blurred ambient canvas (1080x1920) so minimaps, health bars, and killfeeds
-    # on any edge are never cut off.
+    # on any edge are never cut off, with smooth fade-in/out and EBU R128 loudnorm audio.
     filter_complex = (
         "[0:v]split=2[vbg][vfg];"
         "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=24,eq=brightness=-0.24[bg];"
         "[vfg]scale=1080:-2:flags=lanczos[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2-30[comp];"
         "[1:v]format=rgba[ov];"
-        "[comp][ov]overlay=0:0:format=auto[vout]"
+        f"[comp][ov]overlay=0:0:format=auto,fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.2f}:d=0.25[vout]"
     )
 
+    tmp_out = out_file.with_suffix(".tmp.mp4")
     cmd = [
         "ffmpeg", "-y",
         "-ss", f"{start_sec:.2f}",
@@ -116,6 +118,7 @@ def render_short_9_16(
         "-filter_complex", filter_complex,
         "-map", "[vout]",
         "-map", "0:a?",
+        "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
         "-c:v", "libx264",
         "-preset", settings.ffmpeg_preset,
         "-crf", "21",
@@ -123,12 +126,14 @@ def render_short_9_16(
         "-c:a", "aac",
         "-b:a", "128k",
         "-movflags", "+faststart",
-        str(out_file),
+        str(tmp_out),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=300)
     overlay_png.unlink(missing_ok=True)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+        tmp_out.unlink(missing_ok=True)
         raise RuntimeError(f"FFmpeg Short render failed: {proc.stderr[-500:]}")
+    tmp_out.replace(out_file)
 
     # Generate thumbnail at midpoint
     mid = max(0.2, duration / 2.0)

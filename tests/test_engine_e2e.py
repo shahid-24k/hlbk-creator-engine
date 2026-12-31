@@ -243,3 +243,32 @@ def test_twitch_oauth_callback_and_csrf_protection():
     bad = client.get("/api/auth/twitch/callback?code=fake&state=invalid_state")
     assert bad.status_code == 400
     assert "Invalid or expired OAuth state" in bad.json()["detail"]
+
+
+def test_security_path_traversal_and_upload_validation():
+    """Verify ingest blocks arbitrary filesystem paths and upload rejects non-video files."""
+    client = TestClient(app)
+    traversal = client.post(
+        "/api/streams/ingest",
+        json={"title": "Bad", "game_title": "Any", "source_path": "C:/Windows/System32/drivers/etc/hosts"},
+    )
+    assert traversal.status_code == 403
+
+    bad_ext = client.post(
+        "/api/streams/upload",
+        files={"file": ("../../evil.exe", b"MZ", "application/octet-stream")},
+        data={"title": "Bad Upload", "game_title": "Any"},
+    )
+    assert bad_ext.status_code == 400
+    assert "Unsupported video format" in bad_ext.json()["detail"]
+
+
+def test_obs_offline_graceful_handling_and_free_tier_render_yaml():
+    """Verify OBS offline returns 503 cleanly and render.yaml uses only free plans."""
+    client = TestClient(app)
+    obs_res = client.post("/api/streaming/obs/start")
+    assert obs_res.status_code == 503
+
+    render_yaml = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    assert "plan: free" in render_yaml
+    assert "plan: starter" not in render_yaml

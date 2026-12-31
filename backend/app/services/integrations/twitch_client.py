@@ -53,6 +53,21 @@ class TwitchClient:
             resp.raise_for_status()
             return resp.json()
 
+    async def refresh_user_token(self, refresh_token: str) -> dict[str, Any]:
+        """Refresh an expired Twitch user OAuth token."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                "https://id.twitch.tv/oauth2/token",
+                data={
+                    "client_id": self.settings.twitch_client_id,
+                    "client_secret": self.settings.twitch_client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     async def _get_app_token(self) -> str:
         if self.settings.twitch_access_token:
             return self.settings.twitch_access_token
