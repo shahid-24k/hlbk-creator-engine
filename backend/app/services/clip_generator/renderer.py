@@ -99,9 +99,10 @@ def render_short_9_16(
     # HUD-safe 9:16 layout: preserves 100% of 16:9 gameplay width (1080x608) centered over
     # a darkened blurred ambient canvas (1080x1920) so minimaps, health bars, and killfeeds
     # on any edge are never cut off, with smooth fade-in/out and EBU R128 loudnorm audio.
+    # Downscale background before blurring to keep RAM/CPU low on 512MB cloud containers.
     filter_complex = (
         "[0:v]split=2[vbg][vfg];"
-        "[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=24,eq=brightness=-0.24[bg];"
+        "[vbg]scale=135:240:force_original_aspect_ratio=increase,crop=135:240,boxblur=6:1,eq=brightness=-0.24,scale=1080:1920:flags=bilinear[bg];"
         "[vfg]scale=1080:-2:flags=lanczos[fg];"
         "[bg][fg]overlay=(W-w)/2:(H-h)/2-30[comp];"
         "[1:v]format=rgba[ov];"
@@ -121,7 +122,8 @@ def render_short_9_16(
         "-af", "loudnorm=I=-14:TP=-1.5:LRA=11",
         "-c:v", "libx264",
         "-preset", settings.ffmpeg_preset,
-        "-crf", "21",
+        "-crf", "22",
+        "-pix_fmt", "yuv420p",
         "-threads", str(settings.ffmpeg_threads),
         "-c:a", "aac",
         "-b:a", "128k",

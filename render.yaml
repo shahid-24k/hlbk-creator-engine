@@ -21,6 +21,10 @@ services:
         value: approval
       - key: EMBEDDED_WORKER
         value: "true"
+      - key: FFMPEG_THREADS
+        value: "1"
+      - key: FFMPEG_PRESET
+        value: ultrafast
       - key: TWITCH_CHANNEL
         value: hlbk_24k
       - key: TWITCH_URL

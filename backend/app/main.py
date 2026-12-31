@@ -845,9 +845,10 @@ def run_safe_e2e_test(db: Session = Depends(get_db)) -> dict[str, Any]:
     sample_mp4.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
-        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=12",
-        "-f", "lavfi", "-i", "aevalsrc='if(between(t,5,8),0.7*sin(2*PI*440*t),0.02*sin(2*PI*110*t))':d=12:s=44100",
-        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+        "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=15:duration=8",
+        "-f", "lavfi", "-i", "aevalsrc='if(between(t,3,6),0.7*sin(2*PI*440*t),0.02*sin(2*PI*110*t))':d=8:s=44100",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+        "-c:a", "aac", "-shortest",
         str(sample_mp4),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
@@ -857,8 +858,8 @@ def run_safe_e2e_test(db: Session = Depends(get_db)) -> dict[str, Any]:
     analysis = detect_highlights(str(sample_mp4), game_title="Safe E2E Test", min_score=0.30)
     out_short = Path(settings.temp_dir) / "safe_e2e_short.mp4"
     out_thumb = Path(settings.temp_dir) / "safe_e2e_thumb.jpg"
-    start_s = analysis.highlights[0].start_sec if analysis.highlights else 2.0
-    end_s = analysis.highlights[0].end_sec if analysis.highlights else 11.0
+    start_s = analysis.highlights[0].start_sec if analysis.highlights else 1.0
+    end_s = analysis.highlights[0].end_sec if analysis.highlights else 7.0
     label = analysis.highlights[0].event_label if analysis.highlights else "Test Highlight"
 
     rendered = render_short_9_16(
@@ -871,6 +872,8 @@ def run_safe_e2e_test(db: Session = Depends(get_db)) -> dict[str, Any]:
         game_title="Safe E2E Test",
     )
     meta = generate_youtube_metadata("Safe E2E Test", label, "short_9_16")
+    for temp_f in (sample_mp4, out_short, out_thumb):
+        temp_f.unlink(missing_ok=True)
     log_event(db, "INFO", "safe_e2e_test", "Safe E2E test completed (no external publish)")
     db.commit()
 
