@@ -1,0 +1,72 @@
+# =============================================================================
+# HLBK Creator Engine - Production .gitignore
+# =============================================================================
+
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+!frontend/.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*credentials*.json
+*client_secret*.json
+*service_account*.json
+tokens.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Runtime Data, Databases, Media & Temp Files
+data/
+data_test/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.mp4
+*.mkv
+*.flv
+*.mov
+*.avi
+*.wav
+*.mp3
+*.aac
+*.jpg
+*.jpeg
+*.png
+!frontend/public/*.png
+
+# Logs & OS / IDE
+*.log
+logs/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

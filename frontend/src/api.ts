@@ -1,0 +1,65 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+
+export function resolveMediaUrl(path: string): string {
+  if (!path) return "";
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  return `${API_BASE}${path}`;
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, options);
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export const api = {
+  getOverview: () => request<any>("/api/overview"),
+  getHealth: () => request<any>("/api/health"),
+  getStreams: () => request<any[]>("/api/streams"),
+  getHighlights: () => request<any[]>("/api/highlights"),
+  getClips: () => request<any[]>("/api/clips"),
+  getPublishJobs: () => request<any[]>("/api/publish-jobs"),
+  getJobs: () => request<any[]>("/api/jobs"),
+  getStreamingStatus: () => request<any>("/api/streaming/status"),
+  getLogs: (level?: string) => request<any[]>(level ? `/api/logs?level=${level}` : "/api/logs"),
+
+  ingestStream: (payload: { title: string; game_title: string; source_path: string }) =>
+    request<any>("/api/streams/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  uploadStream: (formData: FormData) =>
+    request<any>("/api/streams/upload", { method: "POST", body: formData }),
+
+  approveClip: (clipId: number) =>
+    request<any>(`/api/clips/${clipId}/approve?auto_publish=true`, { method: "POST" }),
+
+  rejectClip: (clipId: number) =>
+    request<any>(`/api/clips/${clipId}/reject`, { method: "POST" }),
+
+  retryJob: (jobId: number) =>
+    request<any>(`/api/jobs/${jobId}/retry`, { method: "POST" }),
+
+  workerTick: () =>
+    request<any>("/api/worker/tick", { method: "POST" }),
+
+  updateSettings: (payload: { publishing_mode?: string; auto_render?: boolean; auto_compilation?: boolean }) =>
+    request<any>("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  cleanupStorage: () =>
+    request<any>("/api/storage/cleanup", { method: "POST" }),
+
+  obsStart: () => request<any>("/api/streaming/obs/start", { method: "POST" }),
+  obsStop: () => request<any>("/api/streaming/obs/stop", { method: "POST" }),
+  getSetupStatus: () => request<any>("/api/setup/status"),
+  runSafeE2ETest: () => request<any>("/api/system/run-safe-e2e-test", { method: "POST" }),
+};

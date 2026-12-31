@@ -1,0 +1,659 @@
+"""FastAPI control plane for HLBK Creator Engine."""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+# Ensure backend/ is on sys.path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import desc, func, select
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.database import get_db, init_db
+from app.models import (
+    BackgroundJob,
+    EngineSetting,
+    GeneratedClip,
+    Highlight,
+    PublishJob,
+    StreamSession,
+    SystemLog,
+    WorkerHeartbeat,
+)
+from app.queue.manager import JobQueueManager
+from app.services.integrations.twitch_client import TwitchClient
+from app.services.integrations.youtube_client import YouTubeClient
+from app.services.logging_service import log_event
+from app.services.pipeline import get_runtime_setting
+from app.services.storage_manager import StorageManager
+from app.services.streaming.multistream import MultistreamManager
+from app.services.streaming.obs_controller import OBSController
+from app.worker import run_once
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    settings = get_settings()
+    settings.ensure_directories()
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="HLBK Creator Engine API",
+    description="Stream. Detect. Create. Publish. | Twitch: hlbk_24k",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+settings = get_settings()
+settings.ensure_directories()
+
+_cors_list = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_list,
+    allow_credentials=_cors_list != ["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.mount("/media", StaticFiles(directory=settings.storage_root), name="media")
+
+
+class StreamIngestRequest(BaseModel):
+    title: str
+    game_title: str = "Unknown Game"
+    source_path: str
+    source_type: str = "local"
+    auto_analyze: bool = True
+
+
+class SettingsUpdateRequest(BaseModel):
+    publishing_mode: str | None = None
+    auto_render: bool | None = None
+    auto_compilation: bool | None = None
+
+
+@app.get("/api/health")
+def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
+    workers = db.scalars(select(WorkerHeartbeat).order_by(desc(WorkerHeartbeat.last_seen_at))).all()
+    storage = StorageManager.get_usage_summary()
+    return {
+        "status": "ok",
+        "brand": "HLBK Creator Engine",
+        "twitch_channel": settings.twitch_channel,
+        "ffmpeg_available": bool(shutil.which("ffmpeg")),
+        "tesseract_available": bool(shutil.which("tesseract")),
+        "storage": storage,
+        "workers": [
+            {
+                "worker_id": w.worker_id,
+                "hostname": w.hostname,
+                "status": w.status,
+                "active_jobs": w.active_jobs,
+                "last_seen_at": w.last_seen_at.isoformat(),
+            }
+            for w in workers
+        ],
+    }
+
+
+@app.get("/api/overview")
+async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
+    twitch = TwitchClient()
+    yt = YouTubeClient()
+    obs = OBSController()
+
+    twitch_status = await twitch.get_channel_status()
+    obs_health = await obs.get_health()
+    yt_quota = yt.get_quota_status(db)
+
+    streams_count = db.scalar(select(func.count(StreamSession.id))) or 0
+    highlights_count = db.scalar(select(func.count(Highlight.id))) or 0
+    clips_count = db.scalar(select(func.count(GeneratedClip.id))) or 0
+    published_count = db.scalar(select(func.count(PublishJob.id)).where(PublishJob.status == "published")) or 0
+    queued_jobs = db.scalar(select(func.count(BackgroundJob.id)).where(BackgroundJob.status.in_(["queued", "running"]))) or 0
+    failed_jobs = db.scalar(select(func.count(BackgroundJob.id)).where(BackgroundJob.status == "dead_letter")) or 0
+
+    return {
+        "config": settings.safe_summary(),
+        "runtime": {
+            "publishing_mode": get_runtime_setting(db, "publishing_mode", settings.publishing_mode),
+            "auto_render": get_runtime_setting(db, "auto_render", "true") == "true",
+            "auto_compilation": get_runtime_setting(db, "auto_compilation", "true") == "true",
+        },
+        "kpis": {
+            "streams": streams_count,
+            "highlights": highlights_count,
+            "clips": clips_count,
+            "published_shorts": published_count,
+            "queued_jobs": queued_jobs,
+            "failed_jobs": failed_jobs,
+        },
+        "twitch": twitch_status,
+        "youtube": {
+            "configured": yt.is_configured,
+            "quota": yt_quota,
+        },
+        "obs": obs_health.to_dict(),
+        "storage": StorageManager.get_usage_summary(),
+    }
+
+
+@app.get("/api/streams")
+def list_streams(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.scalars(select(StreamSession).order_by(desc(StreamSession.created_at)).limit(50)).all()
+    return [
+        {
+            "id": s.id,
+            "title": s.title,
+            "game_title": s.game_title,
+            "source_type": s.source_type,
+            "source_path": s.source_path,
+            "duration_sec": s.duration_sec,
+            "fps": s.fps,
+            "resolution": s.resolution,
+            "status": s.status,
+            "created_at": s.created_at.isoformat(),
+        }
+        for s in rows
+    ]
+
+
+@app.post("/api/streams/ingest")
+def ingest_stream(req: StreamIngestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    if not Path(req.source_path).exists():
+        raise HTTPException(status_code=400, detail=f"Source video not found: {req.source_path}")
+
+    stream = StreamSession(
+        title=req.title,
+        game_title=req.game_title,
+        source_type=req.source_type,
+        source_path=req.source_path,
+        status="ingested",
+    )
+    db.add(stream)
+    db.flush()
+
+    job_id = None
+    if req.auto_analyze:
+        job = JobQueueManager.enqueue(
+            db,
+            job_type="analyze_stream",
+            payload={"stream_id": stream.id},
+            idempotency_key=f"analyze_stream_{stream.id}",
+            priority=3,
+        )
+        job_id = job.id
+
+    log_event(db, "INFO", "ingest", f"Ingested stream #{stream.id}: {stream.title} ({stream.game_title})")
+    db.commit()
+    return {"stream_id": stream.id, "job_id": job_id, "status": stream.status}
+
+
+@app.post("/api/streams/upload")
+async def upload_stream_file(
+    file: UploadFile = File(...),
+    title: str = Form("Uploaded Gameplay"),
+    game_title: str = Form("Unknown Game"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    dest = Path(settings.storage_root) / "streams" / (file.filename or "upload.mp4")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as f:
+        while chunk := await file.read(1024 * 1024):
+            f.write(chunk)
+
+    stream = StreamSession(
+        title=title,
+        game_title=game_title,
+        source_type="local",
+        source_path=str(dest),
+        status="ingested",
+    )
+    db.add(stream)
+    db.flush()
+    job = JobQueueManager.enqueue(
+        db,
+        job_type="analyze_stream",
+        payload={"stream_id": stream.id},
+        idempotency_key=f"analyze_stream_{stream.id}",
+        priority=3,
+    )
+    db.commit()
+    return {"stream_id": stream.id, "job_id": job.id, "file_path": str(dest)}
+
+
+@app.post("/api/streams/{stream_id}/analyze")
+def trigger_analyze(stream_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    stream = db.get(StreamSession, stream_id)
+    if not stream:
+        raise HTTPException(status_code=404, detail="Stream not found")
+    job = JobQueueManager.enqueue(
+        db,
+        job_type="analyze_stream",
+        payload={"stream_id": stream.id},
+        idempotency_key=f"analyze_stream_{stream.id}_manual",
+        priority=2,
+    )
+    db.commit()
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.post("/api/streams/rtmp-webhook")
+def rtmp_record_done_webhook(
+    path: str = Form(...),
+    name: str = Form("hlbk_stream"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Webhook called by nginx-rtmp on_record_done to auto-ingest finished live streams."""
+    if not Path(path).exists():
+        raise HTTPException(status_code=400, detail=f"Recorded file not found: {path}")
+    stream = StreamSession(
+        title=f"Live Stream ({name})",
+        game_title="Live Gameplay",
+        source_type="rtmp_live",
+        source_path=path,
+        status="ingested",
+    )
+    db.add(stream)
+    db.flush()
+    job = JobQueueManager.enqueue(
+        db,
+        job_type="analyze_stream",
+        payload={"stream_id": stream.id},
+        idempotency_key=f"analyze_stream_{stream.id}",
+        priority=2,
+    )
+    log_event(db, "INFO", "rtmp_webhook", f"Auto-ingested RTMP recording #{stream.id}: {path}")
+    db.commit()
+    return {"stream_id": stream.id, "job_id": job.id}
+
+
+@app.post("/api/twitch/sync-vods")
+def trigger_twitch_vod_sync(limit: int = 3, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Queue a cloud worker job to poll & download recent Twitch VODs for hlbk_24k."""
+    job = JobQueueManager.enqueue(
+        db,
+        job_type="sync_twitch_vods",
+        payload={"limit": limit},
+        idempotency_key=f"sync_twitch_vods_{limit}",
+        priority=3,
+    )
+    db.commit()
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.get("/api/highlights")
+def list_highlights(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.scalars(select(Highlight).order_by(desc(Highlight.score)).limit(100)).all()
+    return [
+        {
+            "id": h.id,
+            "stream_id": h.stream_id,
+            "start_sec": h.start_sec,
+            "end_sec": h.end_sec,
+            "peak_sec": h.peak_sec,
+            "score": h.score,
+            "visual_score": h.visual_score,
+            "audio_score": h.audio_score,
+            "ocr_score": h.ocr_score,
+            "event_label": h.event_label,
+            "ocr_text": h.ocr_text,
+            "status": h.status,
+            "created_at": h.created_at.isoformat(),
+        }
+        for h in rows
+    ]
+
+
+@app.get("/api/clips")
+def list_clips(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.scalars(select(GeneratedClip).order_by(desc(GeneratedClip.created_at)).limit(100)).all()
+    storage_root = Path(settings.storage_root).resolve()
+
+    def _to_media_url(path_str: str) -> str:
+        if not path_str:
+            return ""
+        try:
+            rel = Path(path_str).resolve().relative_to(storage_root)
+            return f"/media/{rel.as_posix()}"
+        except Exception:
+            return ""
+
+    return [
+        {
+            "id": c.id,
+            "highlight_id": c.highlight_id,
+            "stream_id": c.stream_id,
+            "format_type": c.format_type,
+            "duration_sec": c.duration_sec,
+            "media_url": _to_media_url(c.file_path),
+            "thumbnail_url": _to_media_url(c.thumbnail_path),
+            "title": c.title,
+            "description": c.description,
+            "hashtags": c.hashtags,
+            "pinned_comment": c.pinned_comment,
+            "has_twitch_cta": c.has_twitch_cta,
+            "approval_status": c.approval_status,
+            "publish_status": c.publish_status,
+            "file_size_mb": round(c.file_size_bytes / (1024 ** 2), 2),
+            "created_at": c.created_at.isoformat(),
+        }
+        for c in rows
+    ]
+
+
+@app.post("/api/clips/{clip_id}/approve")
+def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(get_db)) -> dict[str, Any]:
+    clip = db.get(GeneratedClip, clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    clip.approval_status = "approved"
+    job_id = None
+    if auto_publish:
+        clip.publish_status = "queued"
+        job = JobQueueManager.enqueue(
+            db,
+            job_type="publish_youtube",
+            payload={"clip_id": clip.id},
+            idempotency_key=f"publish_yt_clip_{clip.id}",
+            priority=4,
+        )
+        job_id = job.id
+    db.commit()
+    return {"clip_id": clip.id, "approval_status": clip.approval_status, "publish_job_id": job_id}
+
+
+@app.post("/api/clips/{clip_id}/reject")
+def reject_clip(clip_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    clip = db.get(GeneratedClip, clip_id)
+    if not clip:
+        raise HTTPException(status_code=404, detail="Clip not found")
+    clip.approval_status = "rejected"
+    db.commit()
+    return {"clip_id": clip.id, "approval_status": "rejected"}
+
+
+@app.get("/api/publish-jobs")
+def list_publish_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.scalars(select(PublishJob).order_by(desc(PublishJob.created_at)).limit(100)).all()
+    return [
+        {
+            "id": p.id,
+            "clip_id": p.clip_id,
+            "platform": p.platform,
+            "status": p.status,
+            "external_video_id": p.external_video_id,
+            "external_url": p.external_url,
+            "pinned_comment_posted": p.pinned_comment_posted,
+            "quota_cost": p.quota_cost,
+            "error_message": p.error_message,
+            "created_at": p.created_at.isoformat(),
+        }
+        for p in rows
+    ]
+
+
+@app.get("/api/jobs")
+def list_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    rows = db.scalars(select(BackgroundJob).order_by(desc(BackgroundJob.created_at)).limit(100)).all()
+    return [
+        {
+            "id": j.id,
+            "job_type": j.job_type,
+            "status": j.status,
+            "attempts": j.attempts,
+            "max_attempts": j.max_attempts,
+            "worker_id": j.worker_id,
+            "last_error": j.last_error,
+            "created_at": j.created_at.isoformat(),
+            "updated_at": j.updated_at.isoformat(),
+        }
+        for j in rows
+    ]
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    job = db.get(BackgroundJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    job.status = "queued"
+    job.attempts = 0
+    job.last_error = None
+    db.commit()
+    return {"job_id": job.id, "status": job.status}
+
+
+@app.post("/api/worker/tick")
+def trigger_worker_tick() -> dict[str, Any]:
+    """Process one queued job synchronously (useful for single-node/dev runs)."""
+    worked = run_once("api-inline-worker")
+    return {"processed": worked}
+
+
+@app.get("/api/streaming/status")
+async def streaming_status() -> dict[str, Any]:
+    obs = OBSController()
+    ms = MultistreamManager()
+    twitch = TwitchClient()
+    return {
+        "obs": (await obs.get_health()).to_dict(),
+        "rtmp_ingest_url": settings.rtmp_ingest_url,
+        "destinations": [d.to_dict() for d in ms.get_destinations()],
+        "twitch": await twitch.get_channel_status(),
+    }
+
+
+@app.post("/api/streaming/obs/start")
+async def obs_start() -> dict[str, Any]:
+    obs = OBSController()
+    return await obs.start_stream()
+
+
+@app.post("/api/streaming/obs/stop")
+async def obs_stop() -> dict[str, Any]:
+    obs = OBSController()
+    return await obs.stop_stream()
+
+
+@app.post("/api/settings")
+def update_settings(req: SettingsUpdateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    updates = {}
+    if req.publishing_mode in ("approval", "autonomous"):
+        updates["publishing_mode"] = req.publishing_mode
+    if req.auto_render is not None:
+        updates["auto_render"] = "true" if req.auto_render else "false"
+    if req.auto_compilation is not None:
+        updates["auto_compilation"] = "true" if req.auto_compilation else "false"
+
+    for k, v in updates.items():
+        row = db.get(EngineSetting, k)
+        if not row:
+            db.add(EngineSetting(key=k, value=v))
+        else:
+            row.value = v
+    log_event(db, "INFO", "settings", f"Updated runtime settings: {updates}")
+    db.commit()
+    return {"updated": updates}
+
+
+@app.post("/api/storage/cleanup")
+def cleanup_storage(db: Session = Depends(get_db)) -> dict[str, Any]:
+    res = StorageManager.cleanup_temp_files(db=db, max_age_hours=0)
+    db.commit()
+    return res
+
+
+@app.get("/api/logs")
+def get_logs(level: str | None = None, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
+    stmt = select(SystemLog).order_by(desc(SystemLog.created_at)).limit(150)
+    if level:
+        stmt = stmt.where(SystemLog.level == level.upper())
+    rows = db.scalars(stmt).all()
+    return [
+        {
+            "id": l.id,
+            "level": l.level,
+            "component": l.component,
+            "message": l.message,
+            "details_json": l.details_json,
+            "created_at": l.created_at.isoformat(),
+        }
+        for l in rows
+    ]
+
+
+_OAUTH_STATES: set[str] = set()
+
+
+@app.get("/api/auth/twitch/login")
+def twitch_oauth_login() -> dict[str, str]:
+    """Generate a Twitch OAuth2 authorization URL with CSRF state."""
+    import secrets
+
+    twitch = TwitchClient()
+    if not settings.twitch_client_id:
+        raise HTTPException(status_code=400, detail="TWITCH_CLIENT_ID is not configured in .env")
+    state = secrets.token_urlsafe(24)
+    _OAUTH_STATES.add(state)
+    return {
+        "authorize_url": twitch.get_authorize_url(state),
+        "redirect_uri": settings.twitch_redirect_uri,
+    }
+
+
+@app.get("/api/auth/twitch/callback")
+async def twitch_oauth_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Twitch OAuth2 redirect URI callback endpoint."""
+    if error:
+        raise HTTPException(status_code=400, detail=f"Twitch OAuth error: {error}")
+    if not state or state not in _OAUTH_STATES:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+    _OAUTH_STATES.discard(state)
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code")
+
+    twitch = TwitchClient()
+    token_data = await twitch.exchange_code(code)
+    for k, v in (
+        ("twitch_user_access_token", token_data.get("access_token", "")),
+        ("twitch_user_refresh_token", token_data.get("refresh_token", "")),
+    ):
+        if v:
+            row = db.get(EngineSetting, k)
+            if not row:
+                db.add(EngineSetting(key=k, value=v))
+            else:
+                row.value = v
+    log_event(db, "INFO", "twitch_oauth", f"Twitch OAuth connected for {settings.twitch_channel}")
+    db.commit()
+    return {"connected": True, "channel": settings.twitch_channel, "scopes": token_data.get("scope", [])}
+
+
+@app.get("/api/setup/status")
+async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """First-time setup wizard status for Twitch, YouTube, OBS, and Cloud RTMP."""
+    twitch = TwitchClient()
+    yt = YouTubeClient()
+    obs = OBSController()
+    obs_health = await obs.get_health()
+    return {
+        "steps": [
+            {
+                "id": "twitch",
+                "title": f"Connect Twitch ({settings.twitch_channel})",
+                "configured": twitch.is_configured,
+                "required_env": ["TWITCH_CLIENT_ID", "TWITCH_CLIENT_SECRET", "TWITCH_STREAM_KEY"],
+                "detail": "Connected to Helix API" if twitch.is_configured else "Add Twitch Client ID/Secret in .env",
+            },
+            {
+                "id": "youtube",
+                "title": "Connect YouTube Data API v3",
+                "configured": yt.is_configured,
+                "required_env": ["YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN", "YOUTUBE_STREAM_KEY"],
+                "detail": "OAuth refresh token ready" if yt.is_configured else "Add YouTube OAuth credentials in .env",
+            },
+            {
+                "id": "obs",
+                "title": "Connect OBS Studio & Single-RTMP Relay",
+                "configured": obs_health.connected,
+                "required_env": ["OBS_WS_URL", "OBS_WS_PASSWORD", "RTMP_INGEST_URL"],
+                "detail": f"OBS connected ({obs_health.fps} fps)" if obs_health.connected else f"Enable OBS WebSocket v5 at {settings.obs_ws_url}",
+            },
+            {
+                "id": "safety",
+                "title": "Safe Mode & Approval Gate",
+                "configured": True,
+                "required_env": ["DEV_SAFE_MODE", "PUBLISHING_MODE"],
+                "detail": f"DEV_SAFE_MODE={settings.dev_safe_mode} | Mode={get_runtime_setting(db, 'publishing_mode', settings.publishing_mode)}",
+            },
+        ]
+    }
+
+
+@app.post("/api/system/run-safe-e2e-test")
+def run_safe_e2e_test(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Run a guaranteed non-publishing end-to-end pipeline test with a synthetic sample clip."""
+    import subprocess
+    from app.services.clip_generator.renderer import render_short_9_16
+    from app.services.highlight_engine.fusion import detect_highlights
+    from app.services.integrations.youtube_client import generate_youtube_metadata
+
+    sample_mp4 = Path(settings.temp_dir) / "safe_e2e_sample.mp4"
+    sample_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=12",
+        "-f", "lavfi", "-i", "aevalsrc='if(between(t,5,8),0.7*sin(2*PI*440*t),0.02*sin(2*PI*110*t))':d=12:s=44100",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+        str(sample_mp4),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
+    if proc.returncode != 0:
+        raise HTTPException(status_code=500, detail=f"Sample generation failed: {proc.stderr[-300:]}")
+
+    analysis = detect_highlights(str(sample_mp4), game_title="Safe E2E Test", min_score=0.30)
+    out_short = Path(settings.temp_dir) / "safe_e2e_short.mp4"
+    out_thumb = Path(settings.temp_dir) / "safe_e2e_thumb.jpg"
+    start_s = analysis.highlights[0].start_sec if analysis.highlights else 2.0
+    end_s = analysis.highlights[0].end_sec if analysis.highlights else 11.0
+    label = analysis.highlights[0].event_label if analysis.highlights else "Test Highlight"
+
+    rendered = render_short_9_16(
+        source_path=str(sample_mp4),
+        start_sec=start_s,
+        end_sec=end_s,
+        output_path=str(out_short),
+        thumbnail_path=str(out_thumb),
+        event_label=label,
+        game_title="Safe E2E Test",
+    )
+    meta = generate_youtube_metadata("Safe E2E Test", label, "short_9_16")
+    log_event(db, "INFO", "safe_e2e_test", "Safe E2E test completed (no external publish)")
+    db.commit()
+
+    return {
+        "ok": True,
+        "published_publicly": False,
+        "highlights_detected": len(analysis.highlights),
+        "rendered_duration_sec": rendered["duration_sec"],
+        "rendered_size_bytes": rendered["file_size_bytes"],
+        "twitch_cta_present": settings.mandatory_short_cta in meta["description"],
+    }

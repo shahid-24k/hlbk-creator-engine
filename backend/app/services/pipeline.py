@@ -1,0 +1,363 @@
+"""End-to-end autonomous job handlers for stream analysis, rendering, and publishing."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.models import (
+    EngineSetting,
+    GeneratedClip,
+    Highlight,
+    PublishJob,
+    StreamSession,
+)
+from app.queue.manager import JobQueueManager
+from app.services.clip_generator.renderer import (
+    compute_content_hash,
+    render_compilation_16_9,
+    render_short_9_16,
+)
+from app.services.highlight_engine.fusion import detect_highlights
+from app.services.integrations.youtube_client import YouTubeClient, generate_youtube_metadata
+from app.services.logging_service import log_event
+from app.services.storage_manager import StorageManager
+
+
+def get_runtime_setting(db: Session, key: str, default: str) -> str:
+    row = db.get(EngineSetting, key)
+    return row.value if row else default
+
+
+def handle_analyze_stream(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    stream_id = int(payload["stream_id"])
+    stream = db.get(StreamSession, stream_id)
+    if not stream:
+        raise ValueError(f"StreamSession #{stream_id} not found")
+
+    stream.status = "analyzing"
+    db.flush()
+
+    result = detect_highlights(
+        video_path=stream.source_path,
+        game_title=stream.game_title,
+    )
+    stream.duration_sec = result.duration_sec
+    stream.fps = result.fps
+    stream.resolution = result.resolution
+    stream.status = "analyzed"
+
+    created_ids: list[int] = []
+    for h in result.highlights:
+        hl = Highlight(
+            stream_id=stream.id,
+            start_sec=h.start_sec,
+            end_sec=h.end_sec,
+            peak_sec=h.peak_sec,
+            score=h.score,
+            visual_score=h.visual_score,
+            audio_score=h.audio_score,
+            ocr_score=h.ocr_score,
+            event_label=h.event_label,
+            ocr_text=h.ocr_text,
+            status="detected",
+        )
+        db.add(hl)
+        db.flush()
+        created_ids.append(hl.id)
+
+        auto_render = get_runtime_setting(db, "auto_render", "true").lower() == "true"
+        if auto_render:
+            JobQueueManager.enqueue(
+                db,
+                job_type="render_short",
+                payload={"highlight_id": hl.id, "stream_id": stream.id},
+                idempotency_key=f"render_short_hl_{hl.id}",
+                priority=4,
+            )
+
+    if len(created_ids) >= 2 and get_runtime_setting(db, "auto_compilation", "true").lower() == "true":
+        JobQueueManager.enqueue(
+            db,
+            job_type="render_compilation",
+            payload={"stream_id": stream.id, "highlight_ids": created_ids[:5]},
+            idempotency_key=f"render_comp_stream_{stream.id}",
+            priority=6,
+        )
+
+    log_event(
+        db,
+        "INFO",
+        "highlight_engine",
+        f"Analyzed stream #{stream.id} ({stream.game_title}): {len(created_ids)} highlights detected",
+        {"stream_id": stream.id, "highlight_ids": created_ids},
+    )
+    return {"stream_id": stream.id, "highlights_detected": len(created_ids), "highlight_ids": created_ids}
+
+
+def handle_render_short(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
+    hl_id = int(payload["highlight_id"])
+    hl = db.get(Highlight, hl_id)
+    if not hl:
+        raise ValueError(f"Highlight #{hl_id} not found")
+    stream = db.get(StreamSession, hl.stream_id)
+    if not stream:
+        raise ValueError(f"StreamSession #{hl.stream_id} not found")
+
+    content_hash = compute_content_hash(stream.source_path, hl.start_sec, hl.end_sec, "short_9_16")
+    existing = db.scalar(select(GeneratedClip).where(GeneratedClip.content_hash == content_hash))
+    if existing:
+        return {"clip_id": existing.id, "deduplicated": True}
+
+    out_path = str(Path(settings.storage_root) / "clips" / f"hlbk_short_s{stream.id}_h{hl.id}.mp4")
+    thumb_path = str(Path(settings.storage_root) / "thumbnails" / f"hlbk_short_s{stream.id}_h{hl.id}.jpg")
+
+    rendered = render_short_9_16(
+        source_path=stream.source_path,
+        start_sec=hl.start_sec,
+        end_sec=hl.end_sec,
+        output_path=out_path,
+        thumbnail_path=thumb_path,
+        event_label=hl.event_label,
+        game_title=stream.game_title,
+    )
+
+    meta = generate_youtube_metadata(
+        game_title=stream.game_title,
+        event_label=hl.event_label,
+        format_type="short_9_16",
+        ocr_text=hl.ocr_text,
+    )
+
+    pub_mode = get_runtime_setting(db, "publishing_mode", settings.publishing_mode)
+    auto_approve = pub_mode == "autonomous"
+
+    clip = GeneratedClip(
+        highlight_id=hl.id,
+        stream_id=stream.id,
+        format_type="short_9_16",
+        duration_sec=rendered["duration_sec"],
+        file_path=rendered["file_path"],
+        thumbnail_path=rendered["thumbnail_path"],
+        content_hash=content_hash,
+        title=meta["title"],
+        description=meta["description"],
+        hashtags=meta["hashtags"],
+        pinned_comment=meta["pinned_comment"],
+        has_twitch_cta=True,
+        approval_status="approved" if auto_approve else "pending",
+        publish_status="queued" if auto_approve else "ready",
+        file_size_bytes=rendered["file_size_bytes"],
+    )
+    db.add(clip)
+    hl.status = "rendered"
+    db.flush()
+
+    if auto_approve:
+        JobQueueManager.enqueue(
+            db,
+            job_type="publish_youtube",
+            payload={"clip_id": clip.id},
+            idempotency_key=f"publish_yt_clip_{clip.id}",
+            priority=5,
+        )
+
+    log_event(
+        db,
+        "INFO",
+        "clip_generator",
+        f"Rendered 9:16 Short #{clip.id} ({clip.duration_sec}s) for stream #{stream.id}",
+        {"clip_id": clip.id, "approval_status": clip.approval_status},
+    )
+    return {"clip_id": clip.id, "file_path": clip.file_path, "approval_status": clip.approval_status}
+
+
+def handle_render_compilation(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    settings = get_settings()
+    stream_id = int(payload["stream_id"])
+    hl_ids = [int(x) for x in payload.get("highlight_ids", [])]
+    stream = db.get(StreamSession, stream_id)
+    if not stream:
+        raise ValueError(f"StreamSession #{stream_id} not found")
+
+    hls = db.scalars(select(Highlight).where(Highlight.id.in_(hl_ids)).order_by(Highlight.start_sec.asc())).all()
+    if not hls:
+        return {"skipped": True, "reason": "No highlights"}
+
+    segments = [(h.start_sec, h.end_sec) for h in hls]
+    content_hash = compute_content_hash(stream.source_path, segments[0][0], segments[-1][1], "compilation_16_9")
+    existing = db.scalar(select(GeneratedClip).where(GeneratedClip.content_hash == content_hash))
+    if existing:
+        return {"clip_id": existing.id, "deduplicated": True}
+
+    out_path = str(Path(settings.storage_root) / "compilations" / f"hlbk_comp_s{stream.id}.mp4")
+    thumb_path = str(Path(settings.storage_root) / "thumbnails" / f"hlbk_comp_s{stream.id}.jpg")
+
+    rendered = render_compilation_16_9(
+        source_path=stream.source_path,
+        segments=segments,
+        output_path=out_path,
+        thumbnail_path=thumb_path,
+    )
+    meta = generate_youtube_metadata(
+        game_title=stream.game_title,
+        event_label="Top Moments",
+        format_type="compilation_16_9",
+    )
+
+    clip = GeneratedClip(
+        highlight_id=None,
+        stream_id=stream.id,
+        format_type="compilation_16_9",
+        duration_sec=rendered["duration_sec"],
+        file_path=rendered["file_path"],
+        thumbnail_path=rendered["thumbnail_path"],
+        content_hash=content_hash,
+        title=meta["title"],
+        description=meta["description"],
+        hashtags=meta["hashtags"],
+        pinned_comment=meta["pinned_comment"],
+        has_twitch_cta=True,
+        approval_status="pending",
+        publish_status="ready",
+        file_size_bytes=rendered["file_size_bytes"],
+    )
+    db.add(clip)
+    db.flush()
+    log_event(db, "INFO", "clip_generator", f"Rendered 16:9 Compilation #{clip.id} for stream #{stream.id}")
+    return {"clip_id": clip.id, "file_path": clip.file_path}
+
+
+def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    clip_id = int(payload["clip_id"])
+    clip = db.get(GeneratedClip, clip_id)
+    if not clip:
+        raise ValueError(f"GeneratedClip #{clip_id} not found")
+
+    if clip.approval_status != "approved":
+        return {"skipped": True, "reason": f"Clip approval_status is {clip.approval_status}"}
+
+    # Duplicate publish prevention
+    existing_pub = db.scalar(
+        select(PublishJob).where(
+            PublishJob.clip_id == clip.id,
+            PublishJob.platform == "youtube",
+            PublishJob.status == "published",
+        )
+    )
+    if existing_pub:
+        return {"deduplicated": True, "publish_job_id": existing_pub.id, "external_url": existing_pub.external_url}
+
+    pub_job = PublishJob(
+        clip_id=clip.id,
+        platform="youtube",
+        status="uploading",
+    )
+    db.add(pub_job)
+    db.flush()
+
+    yt = YouTubeClient()
+    tags = [t.lstrip("#") for t in clip.hashtags.split() if t.strip()]
+
+    res = asyncio.run(
+        yt.upload_video(
+            db=db,
+            file_path=clip.file_path,
+            title=clip.title,
+            description=clip.description,
+            tags=tags,
+            pinned_comment=clip.pinned_comment,
+        )
+    )
+
+    pub_job.status = res["status"]
+    pub_job.external_video_id = res.get("external_video_id")
+    pub_job.external_url = res.get("external_url")
+    pub_job.pinned_comment_posted = bool(res.get("pinned_comment_posted", False))
+    pub_job.quota_cost = int(res.get("quota_cost", 0))
+    if res.get("simulated"):
+        pub_job.error_message = res.get("reason")
+    clip.publish_status = "published" if res["status"] == "published" else res["status"]
+    db.flush()
+
+    log_event(
+        db,
+        "INFO",
+        "youtube_publisher",
+        f"YouTube publish for clip #{clip.id}: {pub_job.status}",
+        {"clip_id": clip.id, "simulated": res.get("simulated"), "url": pub_job.external_url},
+    )
+    return {"publish_job_id": pub_job.id, **res}
+
+
+def handle_cleanup_storage(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    return StorageManager.cleanup_temp_files(db=db, max_age_hours=payload.get("max_age_hours"))
+
+
+def handle_sync_twitch_vods(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """Autonomous cloud worker job: poll Twitch VODs for hlbk_24k, download new ones, and queue analysis."""
+    from app.services.integrations.twitch_client import TwitchClient
+
+    settings = get_settings()
+    twitch = TwitchClient()
+    if not twitch.is_configured:
+        return {"skipped": True, "reason": "Twitch API credentials not configured"}
+
+    limit = int(payload.get("limit", 3))
+    vods = asyncio.run(twitch.get_recent_vods(limit=limit))
+    ingested: list[int] = []
+
+    for vod in vods:
+        vod_id = str(vod["id"])
+        existing = db.scalar(select(StreamSession).where(StreamSession.external_id == f"twitch_vod_{vod_id}"))
+        if existing:
+            continue
+
+        out_path = str(Path(settings.storage_root) / "streams" / f"twitch_vod_{vod_id}.mp4")
+        twitch.download_vod(vod["url"], out_path)
+
+        stream = StreamSession(
+            external_id=f"twitch_vod_{vod_id}",
+            title=vod.get("title") or f"Twitch VOD {vod_id}",
+            game_title=vod.get("game_name") or "Twitch Stream",
+            source_type="twitch_vod",
+            source_path=out_path,
+            status="ingested",
+        )
+        db.add(stream)
+        db.flush()
+        JobQueueManager.enqueue(
+            db,
+            job_type="analyze_stream",
+            payload={"stream_id": stream.id},
+            idempotency_key=f"analyze_stream_{stream.id}",
+            priority=3,
+        )
+        ingested.append(stream.id)
+
+    log_event(db, "INFO", "twitch_sync", f"Synced {len(ingested)} new Twitch VODs for {settings.twitch_channel}")
+    return {"synced_stream_ids": ingested}
+
+
+JOB_HANDLERS = {
+    "analyze_stream": handle_analyze_stream,
+    "render_short": handle_render_short,
+    "render_compilation": handle_render_compilation,
+    "publish_youtube": handle_publish_youtube,
+    "cleanup_storage": handle_cleanup_storage,
+    "sync_twitch_vods": handle_sync_twitch_vods,
+}
+
+
+def execute_job(db: Session, job_type: str, payload_json: str) -> dict[str, Any]:
+    handler = JOB_HANDLERS.get(job_type)
+    if not handler:
+        raise ValueError(f"Unknown job_type: {job_type}")
+    payload = json.loads(payload_json or "{}")
+    return handler(db, payload)

@@ -1,0 +1,26 @@
+worker_processes auto;
+events {
+    worker_connections 1024;
+}
+
+rtmp {
+    server {
+        listen 1935;
+        chunk_size 4096;
+
+        application live {
+            live on;
+            record all;
+            record_path /data/streams;
+            record_suffix _%Y%m%d_%H%M%S.flv;
+            record_unique on;
+
+            # Auto-notify HLBK backend API when stream finishes so cloud worker processes it
+            on_record_done http://api:8000/api/streams/rtmp-webhook;
+
+            # Simultaneous push to Twitch (hlbk_24k) + YouTube Live (substituted at container start)
+            ${TWITCH_PUSH_LINE}
+            ${YOUTUBE_PUSH_LINE}
+        }
+    }
+}

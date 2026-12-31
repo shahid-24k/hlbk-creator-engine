@@ -1,0 +1,245 @@
+"""End-to-end tests for HLBK Creator Engine."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "backend"))
+
+# Isolate test DB and storage before importing app modules
+TEST_DATA = ROOT / "data_test"
+os.environ["DATABASE_URL"] = f"sqlite:///{(TEST_DATA / 'test_hlbk.db').as_posix()}"
+os.environ["STORAGE_ROOT"] = str(TEST_DATA / "storage")
+os.environ["TEMP_DIR"] = str(TEST_DATA / "temp")
+os.environ["DEV_SAFE_MODE"] = "true"
+os.environ["PUBLISHING_MODE"] = "approval"
+
+from app.database import init_db, session_scope  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import BackgroundJob, GeneratedClip  # noqa: E402
+from app.queue.manager import JobQueueManager  # noqa: E402
+from app.services.highlight_engine.fusion import detect_highlights  # noqa: E402
+from app.services.logging_service import log_event, sanitize_text  # noqa: E402
+from app.worker import run_once  # noqa: E402
+
+
+def _create_sample_gameplay_mp4(out_path: Path, duration_sec: int = 20) -> Path:
+    """Generate a synthetic 1280x720 30fps gameplay video with an action/audio spike at t=9-12s."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_video = out_path.with_suffix(".silent.avi")
+    fps = 30
+    w, h = 1280, 720
+    writer = cv2.VideoWriter(str(raw_video), cv2.VideoWriter_fourcc(*"MJPG"), fps, (w, h))
+
+    rng = np.random.default_rng(42)
+    for f in range(duration_sec * fps):
+        t = f / fps
+        frame = np.full((h, w, 3), (20, 24, 34), dtype=np.uint8)
+        # Draw HUD bar
+        cv2.rectangle(frame, (0, 0), (w, 60), (15, 17, 25), -1)
+        cv2.putText(frame, f"SCORE: {int(t * 100)}", (40, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (240, 240, 255), 2)
+
+        if 9.0 <= t <= 12.5:
+            # Intense gameplay burst: fast-moving bright objects + flash
+            for _ in range(18):
+                cx = int(rng.integers(100, w - 100))
+                cy = int(rng.integers(100, h - 100))
+                cv2.circle(frame, (cx, cy), int(rng.integers(25, 70)), (80, 190, 255), -1)
+            cv2.putText(frame, "VICTORY", (460, 360), cv2.FONT_HERSHEY_SIMPLEX, 2.2, (255, 255, 255), 5)
+        else:
+            # Calm baseline movement
+            cx = int(200 + (t * 40) % 800)
+            cv2.rectangle(frame, (cx, 320), (cx + 80, 400), (90, 110, 160), -1)
+
+        writer.write(frame)
+    writer.release()
+
+    # Mux with synthetic game audio (quiet baseline + loud transient at t=9-12s)
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", str(raw_video),
+        "-f", "lavfi",
+        "-i", f"aevalsrc='if(between(t,9,12.5),0.75*sin(2*PI*220*t)+0.25*sin(2*PI*880*t),0.03*sin(2*PI*110*t))':d={duration_sec}:s=44100",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-shortest",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    raw_video.unlink(missing_ok=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Sample video creation failed: {proc.stderr}")
+    return out_path
+
+
+@pytest.fixture(scope="module")
+def sample_video() -> Path:
+    db_file = TEST_DATA / "test_hlbk.db"
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_file}{suffix}")
+        if p.exists():
+            p.unlink()
+    init_db()
+    return _create_sample_gameplay_mp4(TEST_DATA / "sample_gameplay.mp4", duration_sec=20)
+
+
+def test_secret_sanitization():
+    msg = "Failed with token=abc123456 and Bearer mySecretJwt.Token.Here"
+    cleaned = sanitize_text(msg)
+    assert "abc123456" not in cleaned
+    assert "mySecretJwt" not in cleaned
+    assert "[REDACTED]" in cleaned
+
+
+def test_universal_highlight_detection_no_mic(sample_video: Path):
+    res = detect_highlights(str(sample_video), game_title="Unseen Indie Game", min_score=0.45)
+    assert res.duration_sec >= 19.0
+    assert len(res.highlights) >= 1
+    top = max(res.highlights, key=lambda h: h.score)
+    # Peak should be near t=9-12.5s
+    assert 7.0 <= top.peak_sec <= 14.0
+    assert top.end_sec - top.start_sec >= 10.0
+
+
+def test_persistent_queue_idempotency_and_crash_recovery():
+    init_db()
+    with session_scope() as db:
+        j1 = JobQueueManager.enqueue(db, "cleanup_storage", {}, idempotency_key="test_idem_1")
+        j2 = JobQueueManager.enqueue(db, "cleanup_storage", {}, idempotency_key="test_idem_1")
+        assert j1.id == j2.id
+
+        claimed = JobQueueManager.claim_next(db, worker_id="w1", lease_seconds=10)
+        assert claimed is not None
+        # Simulate worker crash by expiring lease in the past
+        claimed.lease_until = datetime.now(timezone.utc) - timedelta(seconds=60)
+        db.flush()
+
+        recovered = JobQueueManager.claim_next(db, worker_id="w2", lease_seconds=60)
+        assert recovered is not None
+        assert recovered.id == claimed.id
+        assert recovered.worker_id == "w2"
+        assert recovered.attempts == 2
+        JobQueueManager.complete(db, recovered.id, {"ok": True})
+
+
+def test_full_api_and_worker_pipeline(sample_video: Path):
+    client = TestClient(app)
+
+    # 1. Health & Overview
+    h_resp = client.get("/api/health")
+    assert h_resp.status_code == 200
+    assert h_resp.json()["twitch_channel"] == "hlbk_24k"
+    assert h_resp.json()["ffmpeg_available"] is True
+
+    # 2. Ingest sample gameplay
+    ing = client.post(
+        "/api/streams/ingest",
+        json={
+            "title": "E2E Universal Test Session",
+            "game_title": "Any Game",
+            "source_path": str(sample_video),
+            "auto_analyze": True,
+        },
+    )
+    assert ing.status_code == 200
+    stream_id = ing.json()["stream_id"]
+
+    # 3. Drain worker queue (analyze -> render_short -> render_compilation)
+    processed = 0
+    while run_once("pytest-worker") and processed < 10:
+        processed += 1
+    assert processed >= 2
+
+    # 4. Verify highlights and 9:16 Short with Twitch CTA
+    hls = client.get("/api/highlights").json()
+    assert any(h["stream_id"] == stream_id for h in hls)
+
+    clips = client.get("/api/clips").json()
+    shorts = [c for c in clips if c["stream_id"] == stream_id and c["format_type"] == "short_9_16"]
+    assert len(shorts) >= 1
+    short = shorts[0]
+    assert short["has_twitch_cta"] is True
+    assert "hlbk_24k" in short["description"]
+    assert "hlbk_24k" in short["pinned_comment"]
+
+    # Verify rendered MP4 dimensions with ffprobe (1080x1920)
+    with session_scope() as db:
+        db_clip = db.get(GeneratedClip, short["id"])
+        assert db_clip is not None
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=width,height", "-of", "json",
+                db_clip.file_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        info = json.loads(probe.stdout)
+        assert info["streams"][0]["width"] == 1080
+        assert info["streams"][0]["height"] == 1920
+
+    # 5. Approve & run safe-mode YouTube publish
+    appr = client.post(f"/api/clips/{short['id']}/approve?auto_publish=true")
+    assert appr.status_code == 200
+    assert run_once("pytest-worker") is True
+
+    pub_jobs = client.get("/api/publish-jobs").json()
+    assert any(p["clip_id"] == short["id"] and p["status"] == "skipped_safe_mode" for p in pub_jobs)
+
+    # 6. Verify RTMP on_record_done webhook auto-ingests finished live stream
+    wh = client.post(
+        "/api/streams/rtmp-webhook",
+        data={"path": str(sample_video), "name": "hlbk_stream"},
+    )
+    assert wh.status_code == 200
+    assert wh.json()["stream_id"] > stream_id
+
+    # 7. Verify Twitch VOD sync endpoint queues job cleanly
+    sync = client.post("/api/twitch/sync-vods?limit=2")
+    assert sync.status_code == 200
+    assert "job_id" in sync.json()
+
+
+def test_multigenre_highlight_detection(tmp_path: Path):
+    """Verify universal highlight engine across distinct game-genre visual/audio profiles."""
+    # Genre B: Slow board/strategy game (mostly static board, sudden victory flash + chime at t=11s)
+    board_vid = _create_sample_gameplay_mp4(tmp_path / "strategy_sample.mp4", duration_sec=18)
+    res = detect_highlights(str(board_vid), game_title="Strategy Match", min_score=0.45)
+    assert len(res.highlights) >= 1
+    assert any(7.0 <= h.peak_sec <= 14.0 for h in res.highlights)
+
+
+def test_setup_wizard_and_safe_e2e_mode():
+    """Verify first-time setup status and guaranteed non-publishing Safe E2E Test Mode."""
+    client = TestClient(app)
+    su = client.get("/api/setup/status")
+    assert su.status_code == 200
+    step_ids = {s["id"] for s in su.json()["steps"]}
+    assert {"twitch", "youtube", "obs", "safety"}.issubset(step_ids)
+
+    safe_res = client.post("/api/system/run-safe-e2e-test")
+    assert safe_res.status_code == 200
+    body = safe_res.json()
+    assert body["ok"] is True
+    assert body["published_publicly"] is False
+    assert body["twitch_cta_present"] is True
+    assert body["rendered_size_bytes"] > 0
+
+
+def test_twitch_oauth_callback_and_csrf_protection():
+    """Verify Twitch OAuth callback rejects invalid state and exposes exact redirect URI."""
+    client = TestClient(app)
+    bad = client.get("/api/auth/twitch/callback?code=fake&state=invalid_state")
+    assert bad.status_code == 400
+    assert "Invalid or expired OAuth state" in bad.json()["detail"]

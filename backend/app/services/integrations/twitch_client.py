@@ -1,0 +1,196 @@
+"""Twitch Helix API client for channel monitoring, VODs, and clips."""
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from app.config import get_settings
+
+
+class TwitchClient:
+    """Official Twitch Helix API integration for hlbk_24k."""
+
+    BASE_URL = "https://api.twitch.tv/helix"
+
+    def __init__(self) -> None:
+        self.settings = get_settings()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.settings.twitch_client_id and (self.settings.twitch_access_token or self.settings.twitch_client_secret))
+
+    def get_authorize_url(self, state: str) -> str:
+        """Build the Twitch OAuth2 Authorization Code URL using the configured redirect URI."""
+        from urllib.parse import urlencode
+
+        if not self.settings.twitch_client_id:
+            raise ValueError("TWITCH_CLIENT_ID is not configured")
+        params = urlencode(
+            {
+                "response_type": "code",
+                "client_id": self.settings.twitch_client_id,
+                "redirect_uri": self.settings.twitch_redirect_uri,
+                "scope": "clips:edit user:read:email",
+                "state": state,
+            }
+        )
+        return f"https://id.twitch.tv/oauth2/authorize?{params}"
+
+    async def exchange_code(self, code: str) -> dict[str, Any]:
+        """Exchange an authorization code for user access & refresh tokens."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                "https://id.twitch.tv/oauth2/token",
+                data={
+                    "client_id": self.settings.twitch_client_id,
+                    "client_secret": self.settings.twitch_client_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": self.settings.twitch_redirect_uri,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    async def _get_app_token(self) -> str:
+        if self.settings.twitch_access_token:
+            return self.settings.twitch_access_token
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://id.twitch.tv/oauth2/token",
+                data={
+                    "client_id": self.settings.twitch_client_id,
+                    "client_secret": self.settings.twitch_client_secret,
+                    "grant_type": "client_credentials",
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()["access_token"]
+
+    async def _headers(self) -> dict[str, str]:
+        token = await self._get_app_token()
+        return {
+            "Client-ID": self.settings.twitch_client_id,
+            "Authorization": f"Bearer {token}",
+        }
+
+    async def get_channel_status(self) -> dict[str, Any]:
+        """Return live status and metadata for the configured Twitch channel."""
+        login = self.settings.twitch_channel
+        if not self.is_configured:
+            return {
+                "configured": False,
+                "mode": "mock",
+                "channel": login,
+                "url": self.settings.twitch_url,
+                "is_live": False,
+                "game_name": "Any Game (Universal Mode)",
+                "viewer_count": 0,
+                "title": "Configure TWITCH_CLIENT_ID & TWITCH_CLIENT_SECRET for live Helix telemetry",
+            }
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = await self._headers()
+            user_resp = await client.get(f"{self.BASE_URL}/users", params={"login": login}, headers=headers)
+            user_resp.raise_for_status()
+            users = user_resp.json().get("data", [])
+            if not users:
+                return {"configured": True, "channel": login, "url": self.settings.twitch_url, "is_live": False, "error": "User not found"}
+            user = users[0]
+
+            stream_resp = await client.get(f"{self.BASE_URL}/streams", params={"user_id": user["id"]}, headers=headers)
+            stream_resp.raise_for_status()
+            streams = stream_resp.json().get("data", [])
+            live = streams[0] if streams else None
+            return {
+                "configured": True,
+                "mode": "live",
+                "user_id": user["id"],
+                "channel": login,
+                "display_name": user.get("display_name", login),
+                "url": self.settings.twitch_url,
+                "is_live": bool(live),
+                "game_name": live.get("game_name") if live else "Offline",
+                "viewer_count": live.get("viewer_count", 0) if live else 0,
+                "title": live.get("title", "") if live else "",
+                "started_at": live.get("started_at") if live else None,
+            }
+
+    async def get_recent_vods(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Fetch recent archived VODs for the channel."""
+        if not self.is_configured:
+            return []
+        status = await self.get_channel_status()
+        user_id = status.get("user_id")
+        if not user_id:
+            return []
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = await self._headers()
+            resp = await client.get(
+                f"{self.BASE_URL}/videos",
+                params={"user_id": user_id, "type": "archive", "first": limit},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json().get("data", [])
+
+    async def get_recent_clips(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Fetch recent Twitch clips for the channel."""
+        if not self.is_configured:
+            return []
+        status = await self.get_channel_status()
+        user_id = status.get("user_id")
+        if not user_id:
+            return []
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            headers = await self._headers()
+            resp = await client.get(
+                f"{self.BASE_URL}/clips",
+                params={"broadcaster_id": user_id, "first": limit},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json().get("data", [])
+
+    async def create_clip(self, has_delay: bool = False) -> dict[str, Any]:
+        """Create a Twitch clip on the live broadcast (requires user OAuth with clips:edit)."""
+        if not self.is_configured or not self.settings.twitch_access_token:
+            return {"created": False, "reason": "User OAuth token with clips:edit scope required"}
+        status = await self.get_channel_status()
+        user_id = status.get("user_id")
+        if not user_id or not status.get("is_live"):
+            return {"created": False, "reason": "Channel is not currently live"}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            headers = await self._headers()
+            resp = await client.post(
+                f"{self.BASE_URL}/clips",
+                params={"broadcaster_id": user_id, "has_delay": str(has_delay).lower()},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            data = resp.json().get("data", [])
+            return {"created": True, "clip": data[0] if data else None}
+
+    @staticmethod
+    def download_vod(vod_url: str, output_path: str) -> str:
+        """Download a Twitch VOD to local/cloud storage via yt-dlp."""
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        if not shutil.which("yt-dlp"):
+            raise RuntimeError("yt-dlp binary not found in PATH")
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "yt-dlp",
+            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", str(out),
+            vod_url,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
+        if proc.returncode != 0 or not out.exists():
+            raise RuntimeError(f"yt-dlp VOD download failed: {proc.stderr[-400:]}")
+        return str(out)
