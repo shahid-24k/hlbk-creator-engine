@@ -60,6 +60,12 @@ export const api = {
 
   obsStart: () => request<any>("/api/streaming/obs/start", { method: "POST" }),
   obsStop: () => request<any>("/api/streaming/obs/stop", { method: "POST" }),
+  configureDestination: (destId: string, payload: { stream_key?: string; enabled?: boolean }) =>
+    request<any>(`/api/streaming/destinations/${destId}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   getSetupStatus: () => request<any>("/api/setup/status"),
   runSafeE2ETest: () => request<any>("/api/system/run-safe-e2e-test", { method: "POST" }),
 };

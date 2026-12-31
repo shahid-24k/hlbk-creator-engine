@@ -495,16 +495,62 @@ def trigger_worker_tick() -> dict[str, Any]:
     return {"processed": worked}
 
 
+class DestinationConfigRequest(BaseModel):
+    stream_key: str | None = None
+    enabled: bool | None = None
+
+
 @app.get("/api/streaming/status")
-async def streaming_status() -> dict[str, Any]:
+async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     ms = MultistreamManager()
     twitch = TwitchClient()
     return {
         "obs": await get_effective_obs_health(),
         "rtmp_ingest_url": settings.rtmp_ingest_url,
-        "destinations": [d.to_dict() for d in ms.get_destinations()],
+        "destinations": [d.to_dict() for d in ms.get_destinations(db)],
         "twitch": await twitch.get_channel_status(),
     }
+
+
+@app.post("/api/streaming/destinations/{dest_id}")
+def configure_streaming_destination(
+    dest_id: str,
+    req: DestinationConfigRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Independently configure Twitch or YouTube RTMP stream key and enabled state."""
+    if dest_id not in ("twitch", "youtube"):
+        raise HTTPException(status_code=404, detail=f"Unsupported destination: {dest_id}")
+
+    if req.stream_key is not None:
+        key_clean = req.stream_key.strip()
+        if not key_clean or any(c.isspace() for c in key_clean) or "://" in key_clean or len(key_clean) < 8:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid stream key format (paste only the stream key, not an RTMP URL)",
+            )
+        db_key = f"{dest_id}_stream_key"
+        row = db.get(EngineSetting, db_key)
+        if not row:
+            db.add(EngineSetting(key=db_key, value=key_clean))
+        else:
+            row.value = key_clean
+
+    if req.enabled is not None:
+        en_key = f"{dest_id}_rtmp_enabled"
+        en_val = "true" if req.enabled else "false"
+        row = db.get(EngineSetting, en_key)
+        if not row:
+            db.add(EngineSetting(key=en_key, value=en_val))
+        else:
+            row.value = en_val
+
+    log_event(db, "INFO", "multistream", f"Updated RTMP destination configuration for {dest_id}")
+    db.commit()
+
+    ms = MultistreamManager()
+    dest = next(d for d in ms.get_destinations(db) if d.id == dest_id)
+    return {"updated": True, "destination": dest.to_dict()}
 
 
 @app.post("/api/streaming/obs/start")

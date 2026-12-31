@@ -438,3 +438,65 @@ def test_obs_bridge_auth_heartbeat_command_and_disconnect(monkeypatch):
     )
     assert blocked["ok"] is False
     assert "DEV_SAFE_MODE" in blocked["error"]
+
+
+def test_rtmp_destinations_independent_config_and_secret_masking():
+    """Verify Twitch & YouTube RTMP destinations configure independently without exposing raw keys."""
+    from app.models import SystemLog
+    from app.services.streaming.multistream import MultistreamManager
+
+    client = TestClient(app)
+
+    # 1. Invalid key formats rejected
+    bad_url = client.post(
+        "/api/streaming/destinations/twitch",
+        json={"stream_key": "rtmp://live.twitch.tv/app/secret", "enabled": True},
+    )
+    assert bad_url.status_code == 400
+
+    bad_short = client.post(
+        "/api/streaming/destinations/youtube",
+        json={"stream_key": "short", "enabled": True},
+    )
+    assert bad_short.status_code == 400
+
+    # 2. Configure Twitch only -> YouTube remains unconfigured, raw key never returned
+    tw_secret = "live_99887766_FAKE_TWITCH_KEY"
+    tw_resp = client.post(
+        "/api/streaming/destinations/twitch",
+        json={"stream_key": tw_secret, "enabled": True},
+    )
+    assert tw_resp.status_code == 200
+    tw_data = tw_resp.json()["destination"]
+    assert tw_data["configured"] is True
+    assert tw_data["enabled"] is True
+    assert tw_secret not in str(tw_data)
+    assert tw_data["stream_key_masked"].startswith("liv***")
+
+    st = client.get("/api/streaming/status").json()
+    dest_map = {d["id"]: d for d in st["destinations"]}
+    assert dest_map["twitch"]["enabled"] is True
+    assert dest_map["youtube"]["configured"] is False
+    assert tw_secret not in str(st)
+
+    # 3. Configure YouTube independently & disable Twitch
+    yt_secret = "abcd-efgh-1234-FAKE-YT-KEY"
+    yt_resp = client.post(
+        "/api/streaming/destinations/youtube",
+        json={"stream_key": yt_secret, "enabled": True},
+    )
+    assert yt_resp.status_code == 200
+    assert yt_secret not in str(yt_resp.json())
+
+    dis_tw = client.post("/api/streaming/destinations/twitch", json={"enabled": False})
+    assert dis_tw.status_code == 200
+    assert dis_tw.json()["destination"]["enabled"] is False
+
+    # 4. Verify tee command targets ONLY enabled destination and logs never contain raw keys
+    with session_scope() as db:
+        cmd = MultistreamManager().build_ffmpeg_tee_command(db=db)
+        joined = " ".join(cmd)
+        assert yt_secret in joined
+        assert tw_secret not in joined
+        logs = db.query(SystemLog).all()
+        assert all(tw_secret not in l.message and yt_secret not in l.message for l in logs)

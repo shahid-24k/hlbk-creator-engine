@@ -43,6 +43,7 @@ export default function App() {
   const [uploadGame, setUploadGame] = useState("");
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  const [streamKeyDrafts, setStreamKeyDrafts] = useState<Record<string, string>>({});
 
   const loadAll = async () => {
     try {
@@ -658,16 +659,67 @@ export default function App() {
 
                 <div className="glass-panel rounded-xl p-5 space-y-3">
                   <h2 className="text-sm font-semibold">Multistream Destinations</h2>
-                  <div className="space-y-2">
+                  <div className="space-y-3">
                     {streaming.destinations.map((d: any) => (
-                      <div key={d.id} className="p-3 rounded-lg bg-black/30 border border-white/10 flex justify-between items-center text-xs">
-                        <div>
-                          <div className="font-medium text-white">{d.name}</div>
-                          <div className="text-slate-400">{d.rtmp_url} • {d.target_resolution} @ {d.target_fps}fps</div>
+                      <div key={d.id} className="p-3 rounded-lg bg-black/30 border border-white/10 space-y-2.5 text-xs">
+                        <div className="flex justify-between items-center">
+                          <div>
+                            <div className="font-medium text-white">{d.name}</div>
+                            <div className="text-slate-400">
+                              {d.rtmp_url} • {d.target_resolution} @ {d.target_fps}fps
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              onClick={async () => {
+                                await api.configureDestination(d.id, { enabled: !d.enabled });
+                                await loadAll();
+                              }}
+                              disabled={!d.configured}
+                              className={`px-2 py-0.5 rounded transition disabled:opacity-40 ${
+                                d.enabled
+                                  ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                                  : "bg-slate-700/60 text-slate-300"
+                              }`}
+                            >
+                              {d.enabled ? "Enabled" : d.configured ? "Disabled" : "Key Needed"}
+                            </button>
+                          </div>
                         </div>
-                        <span className={`px-2 py-0.5 rounded ${d.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-700 text-slate-300"}`}>
-                          {d.configured ? "Ready" : "Key Needed"}
-                        </span>
+                        <div className="flex gap-2">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            placeholder={
+                              d.configured
+                                ? `Stream key saved (${d.stream_key_masked}) — enter new key to replace`
+                                : `Paste ${d.id} stream key`
+                            }
+                            value={streamKeyDrafts[d.id] || ""}
+                            onChange={(e) =>
+                              setStreamKeyDrafts((prev) => ({ ...prev, [d.id]: e.target.value }))
+                            }
+                            className="flex-1 bg-black/40 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                          />
+                          <button
+                            onClick={async () => {
+                              const key = (streamKeyDrafts[d.id] || "").trim();
+                              if (!key) return;
+                              setError(null);
+                              try {
+                                await api.configureDestination(d.id, { stream_key: key, enabled: true });
+                                setStreamKeyDrafts((prev) => ({ ...prev, [d.id]: "" }));
+                                await loadAll();
+                              } catch (err: any) {
+                                setError(err.message || "Failed to save stream key");
+                              }
+                            }}
+                            disabled={!(streamKeyDrafts[d.id] || "").trim()}
+                            className="px-3 py-1.5 rounded-lg bg-violet-600/80 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                          >
+                            Save Key
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
