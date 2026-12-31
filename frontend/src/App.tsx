@@ -623,11 +623,28 @@ export default function App() {
                 <div className="glass-panel rounded-xl p-5 space-y-3">
                   <div className="flex justify-between items-center">
                     <h2 className="text-sm font-semibold">OBS Studio Controller</h2>
-                    <span className="text-xs text-slate-400">{streaming.obs.connected ? "Connected" : "Offline"}</span>
+                    <span
+                      className={`text-[11px] px-2 py-0.5 rounded-full ${
+                        streaming.obs.connected
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-slate-700/60 text-slate-300"
+                      }`}
+                    >
+                      {streaming.obs.connected
+                        ? `READY (${streaming.obs.mode === "bridge" ? "Cloud Bridge" : "Direct"})`
+                        : streaming.obs.bridge_connected
+                        ? "Bridge Online • OBS Closed"
+                        : "Offline"}
+                    </span>
                   </div>
                   <div className="text-xs text-slate-400 space-y-1">
                     <div>Single RTMP Ingest: <code className="text-violet-300">{streaming.rtmp_ingest_url}</code></div>
-                    <div>FPS: {streaming.obs.fps} • Dropped: {streaming.obs.dropped_pct}%</div>
+                    <div>
+                      FPS: {streaming.obs.fps} • Bitrate: {streaming.obs.bitrate_kbps} kbps • Dropped: {streaming.obs.dropped_pct}%
+                    </div>
+                    {streaming.obs.error && (
+                      <div className="text-amber-300/90 text-[11px] truncate">Status: {streaming.obs.error}</div>
+                    )}
                   </div>
                   <div className="flex gap-2 pt-2">
                     <button onClick={api.obsStart} className="px-3 py-1.5 rounded-lg bg-emerald-600/20 text-emerald-300 text-xs">

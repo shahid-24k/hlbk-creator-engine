@@ -357,3 +357,73 @@ def test_youtube_oauth_flow_success_failure_invalid_and_expired_state(monkeypatc
     setup_resp = client.get("/api/setup/status").json()
     yt_step = next(st for st in setup_resp["steps"] if st["id"] == "youtube")
     assert yt_step["configured"] is True
+
+
+def test_obs_bridge_auth_heartbeat_command_and_disconnect(monkeypatch):
+    """Verify outbound OBS bridge WebSocket auth, live health telemetry, command relay, and disconnect."""
+    import asyncio
+    from starlette.websockets import WebSocketDisconnect
+    from app.config import get_settings
+    from app.services.streaming.bridge_hub import obs_bridge_hub
+
+    sys.path.insert(0, str(ROOT / "local_agent"))
+    from obs_bridge import handle_cloud_command  # noqa: E402
+    from app.services.streaming.obs_controller import OBSController  # noqa: E402
+
+    s = get_settings()
+    monkeypatch.setattr(s, "obs_bridge_token", "test-bridge-secret-token")
+
+    client = TestClient(app)
+
+    # 1. Invalid token must be rejected
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/api/ws/obs-bridge?token=wrong-token"):
+            pass
+
+    # 2. Valid token connects, sends heartbeat, updates /api/streaming/status and /api/setup/status
+    with client.websocket_connect(
+        "/api/ws/obs-bridge",
+        headers={"Authorization": "Bearer test-bridge-secret-token"},
+    ) as ws:
+        ws.send_json(
+            {
+                "type": "heartbeat",
+                "obs": {
+                    "connected": True,
+                    "streaming": False,
+                    "reconnecting": False,
+                    "fps": 60.0,
+                    "bitrate_kbps": 0,
+                    "dropped_frames": 0,
+                    "total_frames": 0,
+                    "dropped_pct": 0.0,
+                    "duration_sec": 0,
+                },
+            }
+        )
+        # Allow event loop to process heartbeat
+        st = client.get("/api/streaming/status").json()
+        assert st["obs"]["connected"] is True
+        assert st["obs"]["bridge_connected"] is True
+        assert st["obs"]["mode"] == "bridge"
+        assert st["obs"]["fps"] == 60.0
+
+        su = client.get("/api/setup/status").json()
+        obs_step = next(step for step in su["steps"] if step["id"] == "obs")
+        assert obs_step["configured"] is True
+
+    # 3. After disconnect, OBS must report offline (never mocked)
+    st_after = client.get("/api/streaming/status").json()
+    assert st_after["obs"]["bridge_connected"] is False
+    assert obs_bridge_hub.is_bridge_online() is False
+
+    # 4. Safe mode blocks start_stream on local bridge
+    blocked = asyncio.run(
+        handle_cloud_command(
+            OBSController(),
+            {"request_id": "r1", "action": "start_stream"},
+            dev_safe_mode=True,
+        )
+    )
+    assert blocked["ok"] is False
+    assert "DEV_SAFE_MODE" in blocked["error"]

@@ -11,7 +11,7 @@ from typing import Any
 # Ensure backend/ is on sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -36,6 +36,7 @@ from app.services.integrations.youtube_client import YouTubeClient
 from app.services.logging_service import log_event
 from app.services.pipeline import get_runtime_setting
 from app.services.storage_manager import StorageManager
+from app.services.streaming.bridge_hub import dispatch_obs_command, get_effective_obs_health, obs_bridge_hub
 from app.services.streaming.multistream import MultistreamManager
 from app.services.streaming.obs_controller import OBSController
 from app.worker import run_once
@@ -138,7 +139,7 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     obs = OBSController()
 
     twitch_status = await twitch.get_channel_status()
-    obs_health = await obs.get_health()
+    obs_health = await get_effective_obs_health()
     yt_quota = yt.get_quota_status(db)
 
     streams_count = db.scalar(select(func.count(StreamSession.id))) or 0
@@ -168,7 +169,7 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "configured": yt.has_refresh_token(db),
             "quota": yt_quota,
         },
-        "obs": obs_health.to_dict(),
+        "obs": obs_health,
         "storage": StorageManager.get_usage_summary(),
     }
 
@@ -496,11 +497,10 @@ def trigger_worker_tick() -> dict[str, Any]:
 
 @app.get("/api/streaming/status")
 async def streaming_status() -> dict[str, Any]:
-    obs = OBSController()
     ms = MultistreamManager()
     twitch = TwitchClient()
     return {
-        "obs": (await obs.get_health()).to_dict(),
+        "obs": await get_effective_obs_health(),
         "rtmp_ingest_url": settings.rtmp_ingest_url,
         "destinations": [d.to_dict() for d in ms.get_destinations()],
         "twitch": await twitch.get_channel_status(),
@@ -509,20 +509,48 @@ async def streaming_status() -> dict[str, Any]:
 
 @app.post("/api/streaming/obs/start")
 async def obs_start() -> dict[str, Any]:
-    obs = OBSController()
     try:
-        return await obs.start_stream()
+        return await dispatch_obs_command("start_stream")
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"OBS unavailable: {exc}")
 
 
 @app.post("/api/streaming/obs/stop")
 async def obs_stop() -> dict[str, Any]:
-    obs = OBSController()
     try:
-        return await obs.stop_stream()
+        return await dispatch_obs_command("stop_stream")
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"OBS unavailable: {exc}")
+
+
+@app.websocket("/api/ws/obs-bridge")
+async def obs_bridge_websocket(websocket: WebSocket) -> None:
+    """Authenticated outbound WebSocket endpoint for the local Windows 11 OBS bridge."""
+    auth_header = websocket.headers.get("authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if not token:
+        token = websocket.query_params.get("token", "")
+
+    if not obs_bridge_hub.verify_token(token):
+        await websocket.close(code=1008, reason="Unauthorized OBS bridge token")
+        return
+
+    await websocket.accept()
+    await obs_bridge_hub.register(websocket)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            msg_type = msg.get("type")
+            if msg_type == "heartbeat":
+                obs_bridge_hub.update_heartbeat(msg.get("obs", {}))
+            elif msg_type == "command_result":
+                req_id = str(msg.get("request_id", ""))
+                if req_id:
+                    obs_bridge_hub.resolve_command(req_id, msg)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await obs_bridge_hub.unregister(websocket)
 
 
 @app.post("/api/settings")
@@ -714,8 +742,8 @@ async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     twitch = TwitchClient()
     yt = YouTubeClient()
     yt_connected = yt.has_refresh_token(db)
-    obs = OBSController()
-    obs_health = await obs.get_health()
+    obs_health = await get_effective_obs_health()
+    obs_connected = bool(obs_health.get("connected"))
     return {
         "steps": [
             {
@@ -735,9 +763,13 @@ async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
             {
                 "id": "obs",
                 "title": "Connect OBS Studio & Single-RTMP Relay",
-                "configured": obs_health.connected,
-                "required_env": ["OBS_WS_URL", "OBS_WS_PASSWORD", "RTMP_INGEST_URL"],
-                "detail": f"OBS connected ({obs_health.fps} fps)" if obs_health.connected else f"Enable OBS WebSocket v5 at {settings.obs_ws_url}",
+                "configured": obs_connected,
+                "required_env": ["OBS_BRIDGE_TOKEN", "OBS_WS_URL", "OBS_WS_PASSWORD"],
+                "detail": (
+                    f"OBS connected via {obs_health.get('mode', 'local')} ({obs_health.get('fps', 0.0)} fps)"
+                    if obs_connected
+                    else "Start local Windows OBS Bridge (scripts/start_obs_bridge.bat) with OBS WebSocket v5 enabled"
+                ),
             },
             {
                 "id": "safety",

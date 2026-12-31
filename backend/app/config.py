@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     # OBS & Multistreaming
     obs_ws_url: str = "ws://localhost:4455"
     obs_ws_password: str = ""
+    obs_bridge_token: str = ""
+    obs_bridge_stale_sec: int = 15
     rtmp_ingest_url: str = "rtmp://localhost:1935/live/hlbk_stream"
     twitch_stream_key: str = ""
     youtube_stream_key: str = ""

@@ -43,3 +43,5 @@ services:
         sync: false
       - key: YOUTUBE_REDIRECT_URI
         value: https://hlbk-creator-engine-api.onrender.com/api/auth/youtube/callback
+      - key: OBS_BRIDGE_TOKEN
+        sync: false
