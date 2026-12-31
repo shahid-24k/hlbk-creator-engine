@@ -272,3 +272,88 @@ def test_obs_offline_graceful_handling_and_free_tier_render_yaml():
     render_yaml = (ROOT / "render.yaml").read_text(encoding="utf-8")
     assert "plan: free" in render_yaml
     assert "plan: starter" not in render_yaml
+
+
+def test_youtube_oauth_flow_success_failure_invalid_and_expired_state(monkeypatch):
+    """Verify YouTube OAuth 2.0 login, callback storage, CSRF/expiry checks, and secret safety."""
+    import time
+    from urllib.parse import parse_qs, urlparse
+    import app.main as main_mod
+    from app.config import get_settings
+    from app.models import EngineSetting, SystemLog
+    from app.services.integrations.youtube_client import YouTubeClient
+
+    s = get_settings()
+    monkeypatch.setattr(s, "youtube_client_id", "test-yt-client-id")
+    monkeypatch.setattr(s, "youtube_client_secret", "test-yt-client-secret")
+
+    client = TestClient(app)
+
+    # 1. Login generates Google OAuth URL with exact production Render redirect URI & scopes
+    login_resp = client.get("/api/auth/youtube/login")
+    assert login_resp.status_code == 200
+    login_data = login_resp.json()
+    assert login_data["redirect_uri"] == "https://hlbk-creator-engine-api.onrender.com/api/auth/youtube/callback"
+    parsed = urlparse(login_data["authorize_url"])
+    qs = parse_qs(parsed.query)
+    assert "https://www.googleapis.com/auth/youtube.upload" in qs["scope"][0]
+    assert "https://www.googleapis.com/auth/youtube.force-ssl" in qs["scope"][0]
+    state = qs["state"][0]
+
+    # 2. Invalid CSRF state rejected
+    bad_state = client.get("/api/auth/youtube/callback?code=abc&state=forged_state")
+    assert bad_state.status_code == 400
+    assert "Invalid or expired OAuth state" in bad_state.json()["detail"]
+
+    # 3. Expired CSRF state rejected
+    main_mod._OAUTH_STATES["expired_state_tok"] = time.time() - 700.0
+    exp_resp = client.get("/api/auth/youtube/callback?code=abc&state=expired_state_tok")
+    assert exp_resp.status_code == 400
+    assert "Invalid or expired OAuth state" in exp_resp.json()["detail"]
+
+    # 4. OAuth error parameter handled cleanly
+    err_resp = client.get(f"/api/auth/youtube/callback?error=access_denied&state={state}")
+    assert err_resp.status_code == 400
+    assert "access_denied" in err_resp.json()["detail"]
+
+    # 5. Token exchange failure handled cleanly without leaking secrets
+    async def _fail_exchange(_self, _code: str):
+        raise RuntimeError("boom token=secret")
+
+    monkeypatch.setattr(YouTubeClient, "exchange_code", _fail_exchange)
+    login2 = client.get("/api/auth/youtube/login").json()
+    state2 = parse_qs(urlparse(login2["authorize_url"]).query)["state"][0]
+    fail_resp = client.get(f"/api/auth/youtube/callback?code=bad_code&state={state2}")
+    assert fail_resp.status_code == 502
+
+    # 6. Successful callback stores refresh token in DB and updates /api/setup/status
+    fake_refresh = "1//0gFAKE_REFRESH_TOKEN_NEVER_EXPOSED"
+
+    async def _ok_exchange(_self, _code: str):
+        return {
+            "access_token": "ya29.fake_access_token",
+            "refresh_token": fake_refresh,
+            "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl",
+        }
+
+    monkeypatch.setattr(YouTubeClient, "exchange_code", _ok_exchange)
+    login3 = client.get("/api/auth/youtube/login").json()
+    state3 = parse_qs(urlparse(login3["authorize_url"]).query)["state"][0]
+    ok_resp = client.get(f"/api/auth/youtube/callback?code=valid_code&state={state3}")
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["connected"] is True
+    assert ok_body["has_refresh_token"] is True
+    assert fake_refresh not in str(ok_body)
+    assert "ya29.fake_access_token" not in str(ok_body)
+
+    # Verify DB persistence & /api/setup/status
+    with session_scope() as db:
+        row = db.get(EngineSetting, "youtube_refresh_token")
+        assert row is not None and row.value == fake_refresh
+        logs = db.query(SystemLog).all()
+        assert all(fake_refresh not in l.message and "ya29.fake_access_token" not in l.message for l in logs)
+
+    setup_resp = client.get("/api/setup/status").json()
+    yt_step = next(st for st in setup_resp["steps"] if st["id"] == "youtube")
+    assert yt_step["configured"] is True

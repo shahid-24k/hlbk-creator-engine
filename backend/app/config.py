@@ -78,6 +78,7 @@ class Settings(BaseSettings):
     youtube_client_id: str = ""
     youtube_client_secret: str = ""
     youtube_refresh_token: str = ""
+    youtube_redirect_uri: str = "https://hlbk-creator-engine-api.onrender.com/api/auth/youtube/callback"
     youtube_daily_quota_limit: int = 10000
     youtube_default_privacy: Literal["public", "unlisted", "private"] = "public"
     youtube_publish_schedule_cron: str = "0 */4 * * *"

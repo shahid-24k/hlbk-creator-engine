@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import PlatformQuota
+from app.models import EngineSetting, PlatformQuota
 
 
 def generate_youtube_metadata(
@@ -59,17 +59,68 @@ class YouTubeClient:
 
     UPLOAD_COST = 1600
     COMMENT_COST = 50
+    SCOPES = [
+        "https://www.googleapis.com/auth/youtube.upload",
+        "https://www.googleapis.com/auth/youtube.force-ssl",
+    ]
 
     def __init__(self) -> None:
         self.settings = get_settings()
 
-    @property
-    def is_configured(self) -> bool:
+    def get_effective_refresh_token(self, db: Session | None = None) -> str:
+        """Resolve YouTube refresh token from DB settings first, then env config."""
+        if db is not None:
+            row = db.get(EngineSetting, "youtube_refresh_token")
+            if row and row.value:
+                return row.value
+        return self.settings.youtube_refresh_token
+
+    def has_refresh_token(self, db: Session | None = None) -> bool:
         return bool(
             self.settings.youtube_client_id
             and self.settings.youtube_client_secret
-            and self.settings.youtube_refresh_token
+            and self.get_effective_refresh_token(db)
         )
+
+    @property
+    def is_configured(self) -> bool:
+        return self.has_refresh_token(None)
+
+    def get_authorize_url(self, state: str) -> str:
+        """Build the Google OAuth 2.0 authorization URL for YouTube upload & comment scopes."""
+        from urllib.parse import urlencode
+
+        if not self.settings.youtube_client_id:
+            raise ValueError("YOUTUBE_CLIENT_ID is not configured")
+        params = urlencode(
+            {
+                "client_id": self.settings.youtube_client_id,
+                "redirect_uri": self.settings.youtube_redirect_uri,
+                "response_type": "code",
+                "scope": " ".join(self.SCOPES),
+                "access_type": "offline",
+                "prompt": "consent",
+                "include_granted_scopes": "true",
+                "state": state,
+            }
+        )
+        return f"https://accounts.google.com/o/oauth2/v2/auth?{params}"
+
+    async def exchange_code(self, code: str) -> dict[str, Any]:
+        """Exchange Google OAuth authorization code for access & refresh tokens."""
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": self.settings.youtube_client_id,
+                    "client_secret": self.settings.youtube_client_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": self.settings.youtube_redirect_uri,
+                },
+            )
+            resp.raise_for_status()
+            return resp.json()
 
     @staticmethod
     def _today_str() -> str:
@@ -116,14 +167,17 @@ class YouTubeClient:
         row.units_used += cost
         db.flush()
 
-    async def _refresh_access_token(self) -> str:
+    async def _refresh_access_token(self, db: Session | None = None) -> str:
+        refresh_token = self.get_effective_refresh_token(db)
+        if not refresh_token:
+            raise RuntimeError("YouTube refresh token is not configured")
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 "https://oauth2.googleapis.com/token",
                 data={
                     "client_id": self.settings.youtube_client_id,
                     "client_secret": self.settings.youtube_client_secret,
-                    "refresh_token": self.settings.youtube_refresh_token,
+                    "refresh_token": refresh_token,
                     "grant_type": "refresh_token",
                 },
             )
@@ -147,7 +201,7 @@ class YouTubeClient:
             raise FileNotFoundError(f"Rendered clip not found: {file_path}")
 
         # Safety guard: never publish to real channels in dev safe mode or without credentials
-        if self.settings.dev_safe_mode or not self.is_configured:
+        if self.settings.dev_safe_mode or not self.has_refresh_token(db):
             reason = "DEV_SAFE_MODE=true" if self.settings.dev_safe_mode else "YouTube OAuth credentials not configured"
             return {
                 "simulated": True,
@@ -160,7 +214,7 @@ class YouTubeClient:
             }
 
         self._consume_quota(db, self.UPLOAD_COST)
-        token = await self._refresh_access_token()
+        token = await self._refresh_access_token(db)
         privacy = "private" if scheduled_for else (privacy_status or self.settings.youtube_default_privacy)
 
         status_obj: dict[str, Any] = {

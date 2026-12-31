@@ -165,7 +165,7 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         },
         "twitch": twitch_status,
         "youtube": {
-            "configured": yt.is_configured,
+            "configured": yt.has_refresh_token(db),
             "quota": yt_quota,
         },
         "obs": obs_health.to_dict(),
@@ -637,11 +637,83 @@ async def twitch_oauth_callback(
     return {"connected": True, "channel": settings.twitch_channel, "scopes": token_data.get("scope", [])}
 
 
+@app.get("/api/auth/youtube/login")
+def youtube_oauth_login() -> dict[str, str]:
+    """Generate a Google OAuth 2.0 authorization URL with TTL-bounded CSRF state."""
+    import secrets
+    import time
+
+    _prune_oauth_states()
+    yt = YouTubeClient()
+    if not yt.settings.youtube_client_id or not yt.settings.youtube_client_secret:
+        raise HTTPException(
+            status_code=400,
+            detail="YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET must be configured",
+        )
+    state = secrets.token_urlsafe(24)
+    _OAUTH_STATES[state] = time.time()
+    return {
+        "authorize_url": yt.get_authorize_url(state),
+        "redirect_uri": yt.settings.youtube_redirect_uri,
+    }
+
+
+@app.get("/api/auth/youtube/callback")
+async def youtube_oauth_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Google OAuth 2.0 redirect URI callback for YouTube Data API v3."""
+    _prune_oauth_states()
+    if error:
+        log_event(db, "WARNING", "youtube_oauth", f"YouTube OAuth denied or failed: {error}")
+        db.commit()
+        raise HTTPException(status_code=400, detail=f"YouTube OAuth error: {error}")
+    if not state or state not in _OAUTH_STATES:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
+    _OAUTH_STATES.pop(state, None)
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code")
+
+    yt = YouTubeClient()
+    try:
+        token_data = await yt.exchange_code(code)
+    except Exception as exc:
+        log_event(db, "ERROR", "youtube_oauth", f"YouTube OAuth token exchange failed: {type(exc).__name__}")
+        db.commit()
+        raise HTTPException(status_code=502, detail="Failed to exchange Google OAuth authorization code")
+
+    refresh_token = token_data.get("refresh_token") or yt.get_effective_refresh_token(db)
+    if not refresh_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Google did not return a refresh_token; revoke app access and retry with consent",
+        )
+
+    row = db.get(EngineSetting, "youtube_refresh_token")
+    if not row:
+        db.add(EngineSetting(key="youtube_refresh_token", value=refresh_token))
+    else:
+        row.value = refresh_token
+
+    granted_scopes = str(token_data.get("scope", "")).split()
+    log_event(db, "INFO", "youtube_oauth", "YouTube OAuth 2.0 connected and refresh token stored")
+    db.commit()
+    return {
+        "connected": True,
+        "has_refresh_token": True,
+        "scopes": granted_scopes,
+    }
+
+
 @app.get("/api/setup/status")
 async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     """First-time setup wizard status for Twitch, YouTube, OBS, and Cloud RTMP."""
     twitch = TwitchClient()
     yt = YouTubeClient()
+    yt_connected = yt.has_refresh_token(db)
     obs = OBSController()
     obs_health = await obs.get_health()
     return {
@@ -656,9 +728,9 @@ async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
             {
                 "id": "youtube",
                 "title": "Connect YouTube Data API v3",
-                "configured": yt.is_configured,
-                "required_env": ["YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN", "YOUTUBE_STREAM_KEY"],
-                "detail": "OAuth refresh token ready" if yt.is_configured else "Add YouTube OAuth credentials in .env",
+                "configured": yt_connected,
+                "required_env": ["YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REDIRECT_URI"],
+                "detail": "OAuth refresh token connected" if yt_connected else "Authorize via /api/auth/youtube/login or set YOUTUBE_REFRESH_TOKEN",
             },
             {
                 "id": "obs",
