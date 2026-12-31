@@ -263,9 +263,20 @@ def test_security_path_traversal_and_upload_validation():
     assert "Unsupported video format" in bad_ext.json()["detail"]
 
 
-def test_obs_offline_graceful_handling_and_free_tier_render_yaml():
-    """Verify OBS offline returns 503 cleanly and render.yaml uses only free plans."""
+def test_obs_offline_graceful_handling_and_free_tier_render_yaml(monkeypatch):
+    """Verify DEV_SAFE_MODE blocks live start, OBS offline returns 503 cleanly, and render.yaml uses only free plans."""
+    from app.config import get_settings
+
+    s = get_settings()
     client = TestClient(app)
+
+    # Safe mode must block live stream start even when OBS is reachable
+    safe_block = client.post("/api/streaming/obs/start")
+    assert safe_block.status_code == 403
+
+    # With safe mode off and OBS unreachable, returns 503 cleanly
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+    monkeypatch.setattr(s, "obs_ws_url", "ws://127.0.0.1:44999")
     obs_res = client.post("/api/streaming/obs/start")
     assert obs_res.status_code == 503
 

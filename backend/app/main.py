@@ -509,6 +509,11 @@ async def streaming_status() -> dict[str, Any]:
 
 @app.post("/api/streaming/obs/start")
 async def obs_start() -> dict[str, Any]:
+    if get_settings().dev_safe_mode:
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by DEV_SAFE_MODE=true (disable DEV_SAFE_MODE to start live streaming)",
+        )
     try:
         return await dispatch_obs_command("start_stream")
     except Exception as exc:
