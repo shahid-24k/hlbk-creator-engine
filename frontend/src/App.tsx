@@ -268,7 +268,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">
@@ -364,7 +368,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">
@@ -475,7 +483,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">
@@ -932,7 +944,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">
@@ -1040,7 +1056,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">
@@ -1185,7 +1205,11 @@ export default function App() {
                   <div className="glass-panel rounded-xl p-4 space-y-1">
                     <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
                     <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
-                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                      {streaming.youtube_live?.vertical?.live
+                        ? "LIVE (Paired)"
+                        : streaming.youtube_live?.vertical?.encoder_configured
+                        ? `Encoder Ready (${streaming.youtube_live?.vertical?.status || "paired"})`
+                        : "Key Needed / Auto"}
                     </div>
                   </div>
                   <div className="glass-panel rounded-xl p-4 space-y-1">

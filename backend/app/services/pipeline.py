@@ -313,7 +313,7 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
 
 
 def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
-    """Attempt real Twitch Clip creation via Helix API (never fakes offline VOD clips)."""
+    """Create a real Twitch Clip from the corresponding Twitch VOD via POST /helix/videos/clips."""
     from app.services.integrations.twitch_client import TwitchClient
 
     settings = get_settings()
@@ -344,8 +344,33 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         db.flush()
         return {"publish_job_id": pub_job.id, "status": pub_job.status, "simulated": True}
 
+    stream = db.get(StreamSession, clip.stream_id)
+    ext_id = (stream.external_id or "") if stream else ""
+    if not ext_id.startswith("twitch_vod_"):
+        pub_job.status = "skipped_no_vod"
+        pub_job.error_message = "Clip source is not a Twitch VOD"
+        db.flush()
+        return {"publish_job_id": pub_job.id, "status": pub_job.status}
+
+    vod_id = ext_id.replace("twitch_vod_", "", 1)
+    hl = db.get(Highlight, clip.highlight_id) if clip.highlight_id else None
+    if hl is not None:
+        dur = max(5.0, min(60.0, round(hl.end_sec - hl.start_sec, 1)))
+        vod_offset = max(int(round(dur)), int(round(hl.end_sec)))
+    else:
+        dur = max(5.0, min(60.0, round(clip.duration_sec, 1)))
+        vod_offset = int(round(dur))
+
     twitch = TwitchClient()
-    res = asyncio.run(twitch.create_clip(db=db))
+    res = asyncio.run(
+        twitch.create_clip_from_vod(
+            vod_id=vod_id,
+            vod_offset=vod_offset,
+            duration=dur,
+            title=clip.title,
+            db=db,
+        )
+    )
     pub_job.status = res.get("status", "failed")
     pub_job.external_video_id = res.get("clip_id")
     pub_job.external_url = res.get("url")
@@ -357,8 +382,8 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         db,
         "INFO",
         "twitch_publisher",
-        f"Twitch clip publish for clip #{clip.id}: {pub_job.status}",
-        {"clip_id": clip.id, "url": pub_job.external_url},
+        f"Twitch VOD clip publish for clip #{clip.id} (vod {vod_id}): {pub_job.status}",
+        {"clip_id": clip.id, "vod_id": vod_id, "url": pub_job.external_url},
     )
     return {"publish_job_id": pub_job.id, **res}
 

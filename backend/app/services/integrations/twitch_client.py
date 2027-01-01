@@ -33,7 +33,7 @@ class TwitchClient:
                 "response_type": "code",
                 "client_id": self.settings.twitch_client_id,
                 "redirect_uri": self.settings.twitch_redirect_uri,
-                "scope": "clips:edit user:read:email",
+                "scope": "channel:manage:clips clips:edit user:read:email",
                 "state": state,
             }
         )
@@ -215,11 +215,18 @@ class TwitchClient:
             resp.raise_for_status()
             return resp.json().get("data", [])
 
-    async def create_clip(self, has_delay: bool = False, db: Any = None) -> dict[str, Any]:
-        """Create a Twitch clip on the live broadcast (requires user OAuth with clips:edit).
+    async def create_clip_from_vod(
+        self,
+        vod_id: str,
+        vod_offset: int,
+        duration: float = 30.0,
+        title: str = "",
+        db: Any = None,
+    ) -> dict[str, Any]:
+        """Create a Twitch Clip from an offline VOD via POST https://api.twitch.tv/helix/videos/clips.
 
-        Note: Twitch Helix POST /clips only supports currently-live broadcasts;
-        Twitch does not provide a public API endpoint to create Clips from offline VODs.
+        Requires a User Access Token with `channel:manage:clips` (or `editor:manage:clips`).
+        `vod_offset` is the zero-based end timestamp in seconds and must be >= `duration`.
         """
         from app.models import EngineSetting
 
@@ -233,24 +240,32 @@ class TwitchClient:
         if not user_token:
             user_token = self.settings.twitch_access_token
         if not user_token:
-            return {"created": False, "status": "unconfigured", "reason": "User OAuth token with clips:edit scope required"}
-
-        status = await self.get_channel_status()
-        user_id = status.get("user_id")
-        if not user_id or not status.get("is_live"):
             return {
                 "created": False,
-                "status": "skipped_offline_vod",
-                "reason": "Twitch Helix POST /clips only supports live broadcasts; offline VOD clip creation is not supported by Twitch API",
+                "status": "unconfigured",
+                "reason": "Twitch User OAuth token with channel:manage:clips scope required (authorize at /api/auth/twitch/login)",
             }
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        status = await self.get_channel_status()
+        broadcaster_id = status.get("user_id")
+        if not broadcaster_id:
+            return {"created": False, "status": "failed", "reason": "Unable to resolve Twitch broadcaster_id"}
+
+        dur_clamped = round(max(5.0, min(60.0, float(duration))), 1)
+        end_offset = max(int(round(dur_clamped)), int(vod_offset))
+        params: dict[str, Any] = {
+            "broadcaster_id": str(broadcaster_id),
+            "editor_id": str(broadcaster_id),
+            "vod_id": str(vod_id),
+            "vod_offset": end_offset,
+            "duration": dur_clamped,
+        }
+        if title:
+            params["title"] = title[:100]
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
             headers = {"Client-ID": self.settings.twitch_client_id, "Authorization": f"Bearer {user_token}"}
-            resp = await client.post(
-                f"{self.BASE_URL}/clips",
-                params={"broadcaster_id": user_id, "has_delay": str(has_delay).lower()},
-                headers=headers,
-            )
+            resp = await client.post(f"{self.BASE_URL}/videos/clips", params=params, headers=headers)
             if resp.status_code == 401 and refresh_tok and self.settings.twitch_client_secret:
                 refreshed = await self.refresh_user_token(refresh_tok)
                 user_token = refreshed.get("access_token", "")
@@ -260,11 +275,14 @@ class TwitchClient:
                         db.merge(EngineSetting(key="twitch_user_refresh_token", value=refreshed["refresh_token"]))
                     db.flush()
                 headers["Authorization"] = f"Bearer {user_token}"
-                resp = await client.post(
-                    f"{self.BASE_URL}/clips",
-                    params={"broadcaster_id": user_id, "has_delay": str(has_delay).lower()},
-                    headers=headers,
-                )
+                resp = await client.post(f"{self.BASE_URL}/videos/clips", params=params, headers=headers)
+
+            if resp.status_code in (401, 403):
+                return {
+                    "created": False,
+                    "status": "auth_required",
+                    "reason": f"Twitch VOD clip rejected ({resp.status_code}): re-authorize at /api/auth/twitch/login for channel:manage:clips scope",
+                }
             resp.raise_for_status()
             data = resp.json().get("data", [])
             clip = data[0] if data else None

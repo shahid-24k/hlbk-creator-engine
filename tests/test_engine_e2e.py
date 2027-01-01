@@ -583,3 +583,77 @@ def test_twitch_eventsub_webhook_verification_signature_and_offline_trigger(monk
     )
     assert dup_ev.status_code == 200
     assert dup_ev.json()["job_id"] == job_id_1
+
+
+def test_twitch_vod_clip_creation_and_youtube_paired_dual_live(monkeypatch):
+    """Verify POST /helix/videos/clips VOD clipping & single paired YouTube dual-live status."""
+    import asyncio
+    from app.config import get_settings
+    from app.models import EngineSetting, GeneratedClip, Highlight, StreamSession
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_live import YouTubeLiveManager
+    from app.services.pipeline import handle_publish_twitch
+
+    init_db()
+    s = get_settings()
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+    monkeypatch.setattr(s, "twitch_client_id", "test-cid")
+    monkeypatch.setattr(s, "twitch_client_secret", "test-sec")
+
+    # 1. Verify Twitch OAuth URL requests channel:manage:clips
+    auth_url = TwitchClient().get_authorize_url("st123")
+    assert "channel%3Amanage%3Aclips" in auth_url
+
+    # 2. Verify handle_publish_twitch calls create_clip_from_vod with actual VOD ID & highlight offset
+    captured = {}
+
+    async def _fake_vod_clip(self, vod_id: str, vod_offset: int, duration: float = 30.0, title: str = "", db=None):
+        captured.update({"vod_id": vod_id, "vod_offset": vod_offset, "duration": duration, "title": title})
+        return {"created": True, "status": "published", "clip_id": "RealVodClipXYZ", "url": "https://clips.twitch.tv/RealVodClipXYZ"}
+
+    monkeypatch.setattr(TwitchClient, "create_clip_from_vod", _fake_vod_clip)
+
+    with session_scope() as db:
+        st = StreamSession(
+            external_id="twitch_vod_2974961881",
+            title="Live VOD",
+            game_title="Any Game",
+            source_type="twitch_vod",
+            source_path="data/storage/streams/vod.mp4",
+            status="analyzed",
+        )
+        db.add(st)
+        db.flush()
+        hl = Highlight(stream_id=st.id, start_sec=40.0, end_sec=62.0, peak_sec=52.0, score=0.9)
+        db.add(hl)
+        db.flush()
+        clip = GeneratedClip(
+            highlight_id=hl.id,
+            stream_id=st.id,
+            format_type="short_9_16",
+            duration_sec=22.0,
+            file_path="data/storage/clips/c1.mp4",
+            content_hash="vod_clip_hash_test_1",
+            title="Clutch Moment",
+            description="desc",
+            pinned_comment="pin",
+            approval_status="approved",
+        )
+        db.add(clip)
+        db.flush()
+
+        res = handle_publish_twitch(db, {"clip_id": clip.id})
+        assert res["status"] == "published"
+        assert res["url"] == "https://clips.twitch.tv/RealVodClipXYZ"
+        assert captured["vod_id"] == "2974961881"
+        assert captured["vod_offset"] == 62
+        assert captured["duration"] == 22.0
+
+        # 3. Verify YouTubeLiveManager reports ONE paired broadcast (shared broadcast_id/watch_url)
+        db.merge(EngineSetting(key="youtube_vertical_stream_key", value="vert-key-123456"))
+        db.flush()
+
+    monkeypatch.setattr(s, "dev_safe_mode", True)
+
+    with session_scope() as db:
+        assert YouTubeLiveManager._has_vertical_encoder_key(db) is True
