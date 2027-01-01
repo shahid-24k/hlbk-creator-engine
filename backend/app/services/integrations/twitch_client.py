@@ -210,3 +210,57 @@ class TwitchClient:
         if proc.returncode != 0 or not out.exists():
             raise RuntimeError(f"yt-dlp VOD download failed: {proc.stderr[-400:]}")
         return str(out)
+
+    async def list_eventsub_subscriptions(self) -> list[dict[str, Any]]:
+        """List Twitch EventSub subscriptions for the configured app."""
+        if not (self.settings.twitch_client_id and self.settings.twitch_client_secret):
+            return []
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            headers = await self._headers()
+            resp = await client.get(f"{self.BASE_URL}/eventsub/subscriptions", headers=headers)
+            resp.raise_for_status()
+            return resp.json().get("data", [])
+
+    async def register_stream_offline_eventsub(
+        self,
+        broadcaster_user_id: str,
+        callback_url: str,
+        secret: str,
+    ) -> dict[str, Any]:
+        """Register stream.offline webhook subscription with Twitch EventSub."""
+        if not (self.settings.twitch_client_id and self.settings.twitch_client_secret):
+            raise RuntimeError("TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET are required")
+        if not secret:
+            raise RuntimeError("TWITCH_EVENTSUB_SECRET is required")
+
+        existing = await self.list_eventsub_subscriptions()
+        for sub in existing:
+            cond = sub.get("condition", {})
+            tr = sub.get("transport", {})
+            if (
+                sub.get("type") == "stream.offline"
+                and cond.get("broadcaster_user_id") == broadcaster_user_id
+                and tr.get("callback") == callback_url
+                and sub.get("status") in ("enabled", "webhook_callback_verification_pending")
+            ):
+                return {"already_registered": True, "subscription": sub}
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            headers = await self._headers()
+            resp = await client.post(
+                f"{self.BASE_URL}/eventsub/subscriptions",
+                headers=headers,
+                json={
+                    "type": "stream.offline",
+                    "version": "1",
+                    "condition": {"broadcaster_user_id": broadcaster_user_id},
+                    "transport": {
+                        "method": "webhook",
+                        "callback": callback_url,
+                        "secret": secret,
+                    },
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json().get("data", [])
+            return {"already_registered": False, "subscription": data[0] if data else None}

@@ -573,4 +573,13 @@ def test_twitch_eventsub_webhook_verification_signature_and_offline_trigger(monk
     )
     assert ok_ev.status_code == 200
     assert ok_ev.json()["received"] is True
-    assert "job_id" in ok_ev.json()
+    job_id_1 = ok_ev.json()["job_id"]
+
+    # 4. Duplicate event with same Twitch-Eventsub-Message-Id is deduplicated
+    dup_ev = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=ev_body,
+        headers=_signed_headers("m3", "2027-01-01T00:00:02Z", "notification", ev_body),
+    )
+    assert dup_ev.status_code == 200
+    assert dup_ev.json()["job_id"] == job_id_1

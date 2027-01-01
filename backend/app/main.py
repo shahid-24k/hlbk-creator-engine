@@ -401,6 +401,48 @@ async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db
     return {"received": True}
 
 
+@app.get("/api/webhooks/twitch-eventsub/status")
+async def twitch_eventsub_status() -> dict[str, Any]:
+    """Return non-sensitive Twitch EventSub subscription status."""
+    twitch = TwitchClient()
+    secret_set = bool(get_settings().twitch_eventsub_secret)
+    subs = await twitch.list_eventsub_subscriptions()
+    offline_subs = [
+        {"id": s.get("id"), "status": s.get("status"), "type": s.get("type"), "callback": s.get("transport", {}).get("callback")}
+        for s in subs
+        if s.get("type") == "stream.offline"
+    ]
+    return {"secret_configured": secret_set, "subscriptions": offline_subs}
+
+
+@app.post("/api/webhooks/twitch-eventsub/register")
+async def register_twitch_eventsub(
+    broadcaster_user_id: str = "1623413145",
+    callback_url: str = "https://hlbk-creator-engine-api.onrender.com/api/webhooks/twitch-eventsub",
+) -> dict[str, Any]:
+    """Register Twitch stream.offline EventSub webhook using Render's configured secret."""
+    secret = get_settings().twitch_eventsub_secret
+    if not secret:
+        raise HTTPException(status_code=503, detail="TWITCH_EVENTSUB_SECRET is not configured")
+    twitch = TwitchClient()
+    try:
+        res = await twitch.register_stream_offline_eventsub(
+            broadcaster_user_id=broadcaster_user_id,
+            callback_url=callback_url,
+            secret=secret,
+        )
+        sub = res.get("subscription") or {}
+        return {
+            "already_registered": res.get("already_registered", False),
+            "id": sub.get("id"),
+            "status": sub.get("status"),
+            "type": sub.get("type"),
+            "callback": sub.get("transport", {}).get("callback"),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Twitch EventSub registration failed: {type(exc).__name__}")
+
+
 @app.get("/api/highlights")
 def list_highlights(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(Highlight).order_by(desc(Highlight.score)).limit(100)).all()
