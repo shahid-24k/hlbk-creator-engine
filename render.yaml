@@ -39,6 +39,8 @@ services:
         sync: false
       - key: TWITCH_REDIRECT_URI
         sync: false
+      - key: TWITCH_EVENTSUB_SECRET
+        sync: false
       - key: YOUTUBE_CLIENT_ID
         sync: false
       - key: YOUTUBE_CLIENT_SECRET

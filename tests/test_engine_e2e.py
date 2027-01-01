@@ -518,3 +518,59 @@ def test_rtmp_destinations_independent_config_and_secret_masking(monkeypatch):
         assert tw_secret not in joined
         logs = db.query(SystemLog).all()
         assert all(tw_secret not in l.message and yt_secret not in l.message for l in logs)
+
+
+def test_twitch_eventsub_webhook_verification_signature_and_offline_trigger(monkeypatch):
+    """Verify Twitch EventSub HMAC validation, challenge handshake, and stream.offline VOD sync."""
+    import hashlib
+    import hmac
+    from app.config import get_settings
+
+    s = get_settings()
+    secret = "test_eventsub_hmac_secret_123"
+    monkeypatch.setattr(s, "twitch_eventsub_secret", secret)
+    client = TestClient(app)
+
+    def _signed_headers(msg_id: str, msg_ts: str, msg_type: str, body_bytes: bytes, sig_override: str | None = None):
+        mac = hmac.new(
+            secret.encode("utf-8"),
+            msg_id.encode("utf-8") + msg_ts.encode("utf-8") + body_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        return {
+            "Twitch-Eventsub-Message-Id": msg_id,
+            "Twitch-Eventsub-Message-Timestamp": msg_ts,
+            "Twitch-Eventsub-Message-Type": msg_type,
+            "Twitch-Eventsub-Message-Signature": sig_override or f"sha256={mac}",
+            "Content-Type": "application/json",
+        }
+
+    # 1. Invalid signature must be rejected (403)
+    bad_body = json.dumps({"challenge": "abc"}).encode("utf-8")
+    bad = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=bad_body,
+        headers=_signed_headers("m1", "2027-01-01T00:00:00Z", "webhook_callback_verification", bad_body, sig_override="sha256=bad"),
+    )
+    assert bad.status_code == 403
+
+    # 2. Valid webhook_callback_verification returns exact challenge
+    ch_body = json.dumps({"challenge": "hlbk_challenge_xyz"}).encode("utf-8")
+    ok_ch = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=ch_body,
+        headers=_signed_headers("m2", "2027-01-01T00:00:01Z", "webhook_callback_verification", ch_body),
+    )
+    assert ok_ch.status_code == 200
+    assert ok_ch.text == "hlbk_challenge_xyz"
+
+    # 3. Valid stream.offline notification enqueues sync_twitch_vods idempotently
+    ev_body = json.dumps({"subscription": {"type": "stream.offline"}, "event": {"broadcaster_user_login": "hlbk_24k"}}).encode("utf-8")
+    ok_ev = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=ev_body,
+        headers=_signed_headers("m3", "2027-01-01T00:00:02Z", "notification", ev_body),
+    )
+    assert ok_ev.status_code == 200
+    assert ok_ev.json()["received"] is True
+    assert "job_id" in ok_ev.json()

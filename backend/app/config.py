@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     twitch_access_token: str = ""
     twitch_refresh_token: str = ""
     twitch_redirect_uri: str = "http://localhost:8000/api/auth/twitch/callback"
+    twitch_eventsub_secret: str = ""
 
     # YouTube Data API v3
     youtube_client_id: str = ""

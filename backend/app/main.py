@@ -11,7 +11,7 @@ from typing import Any
 # Ensure backend/ is on sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -348,6 +348,57 @@ def trigger_twitch_vod_sync(limit: int = 3, db: Session = Depends(get_db)) -> di
     )
     db.commit()
     return {"job_id": job.id, "status": job.status}
+
+
+@app.post("/api/webhooks/twitch-eventsub")
+async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db)):
+    """Verify Twitch EventSub HMAC signature and trigger instant VOD sync on stream.offline."""
+    import hashlib
+    import hmac
+    import json
+
+    secret = get_settings().twitch_eventsub_secret
+    if not secret:
+        raise HTTPException(status_code=503, detail="TWITCH_EVENTSUB_SECRET is not configured")
+
+    msg_id = request.headers.get("Twitch-Eventsub-Message-Id", "")
+    msg_ts = request.headers.get("Twitch-Eventsub-Message-Timestamp", "")
+    msg_sig = request.headers.get("Twitch-Eventsub-Message-Signature", "")
+    msg_type = request.headers.get("Twitch-Eventsub-Message-Type", "")
+    raw_body = await request.body()
+
+    hmac_payload = msg_id.encode("utf-8") + msg_ts.encode("utf-8") + raw_body
+    expected_sig = "sha256=" + hmac.new(secret.encode("utf-8"), hmac_payload, hashlib.sha256).hexdigest()
+    if not msg_sig or not hmac.compare_digest(msg_sig, expected_sig):
+        raise HTTPException(status_code=403, detail="Invalid Twitch EventSub signature")
+
+    payload = json.loads(raw_body.decode("utf-8") or "{}")
+
+    if msg_type == "webhook_callback_verification":
+        challenge = payload.get("challenge", "")
+        return Response(content=challenge, media_type="text/plain", status_code=200)
+
+    if msg_type == "revocation":
+        sub_type = payload.get("subscription", {}).get("type", "unknown")
+        log_event(db, "WARNING", "twitch_eventsub", f"EventSub subscription revoked: {sub_type}")
+        db.commit()
+        return {"received": True, "revoked": True}
+
+    if msg_type == "notification":
+        sub_type = payload.get("subscription", {}).get("type", "")
+        if sub_type == "stream.offline":
+            job = JobQueueManager.enqueue(
+                db,
+                job_type="sync_twitch_vods",
+                payload={"limit": 3, "source": "eventsub_offline"},
+                idempotency_key=f"eventsub_vod_{msg_id or 'latest'}",
+                priority=2,
+            )
+            log_event(db, "INFO", "twitch_eventsub", f"Stream offline received; queued VOD sync job #{job.id}")
+            db.commit()
+            return {"received": True, "job_id": job.id}
+
+    return {"received": True}
 
 
 @app.get("/api/highlights")
