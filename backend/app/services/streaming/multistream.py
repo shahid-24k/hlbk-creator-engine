@@ -97,33 +97,34 @@ class MultistreamManager:
         self._custom_destinations.append(dest)
 
     def build_ffmpeg_tee_command(self, input_rtmp: str | None = None, db: Session | None = None) -> list[str]:
-        """Build an FFmpeg tee muxer command to fan out 1 stream to all enabled platforms."""
+        """Build an FFmpeg multi-output FLV command to fan out 1 stream to all enabled platforms."""
         src = input_rtmp or self.settings.rtmp_ingest_url
         targets: list[str] = []
 
-        slave_opts = "f=flv:flvflags=no_duration_filesize:use_fifo=1:fifo_options=attempt_recovery=1\\:drop_pkts_on_overflow=1:onfail=ignore"
         twitch_key = self.resolve_stream_key("twitch", db)
         if twitch_key and self.is_destination_enabled("twitch", db):
-            targets.append(f"[{slave_opts}]rtmp://live.twitch.tv/app/{twitch_key}")
+            targets.append(f"rtmp://live.twitch.tv/app/{twitch_key}")
 
         youtube_key = self.resolve_stream_key("youtube", db)
         if youtube_key and self.is_destination_enabled("youtube", db):
-            targets.append(f"[{slave_opts}]rtmp://a.rtmp.youtube.com/live2/{youtube_key}")
+            targets.append(f"rtmp://a.rtmp.youtube.com/live2/{youtube_key}")
 
         if not targets:
             return []
 
-        return [
+        cmd = [
             "ffmpeg",
-            "-fflags", "+genpts",
             "-analyzeduration", "500000",
             "-probesize", "500000",
             "-rw_timeout", "5000000",
             "-i", src,
-            "-c:v", "copy",
-            "-c:a", "copy",
-            "-f", "tee",
-            "-map", "0:v",
-            "-map", "0:a",
-            "|".join(targets),
         ]
+        for target_url in targets:
+            cmd.extend([
+                "-c:v", "copy",
+                "-c:a", "copy",
+                "-flvflags", "no_duration_filesize",
+                "-f", "flv",
+                target_url,
+            ])
+        return cmd
