@@ -23,6 +23,8 @@ os.environ["STORAGE_ROOT"] = str(TEST_DATA / "storage")
 os.environ["TEMP_DIR"] = str(TEST_DATA / "temp")
 os.environ["DEV_SAFE_MODE"] = "true"
 os.environ["PUBLISHING_MODE"] = "approval"
+os.environ["TWITCH_STREAM_KEY"] = ""
+os.environ["YOUTUBE_STREAM_KEY"] = ""
 
 from app.database import init_db, session_scope  # noqa: E402
 from app.main import app  # noqa: E402
@@ -444,10 +446,21 @@ def test_obs_bridge_auth_heartbeat_command_and_disconnect(monkeypatch):
     assert "DEV_SAFE_MODE" in blocked["error"]
 
 
-def test_rtmp_destinations_independent_config_and_secret_masking():
+def test_rtmp_destinations_independent_config_and_secret_masking(monkeypatch):
     """Verify Twitch & YouTube RTMP destinations configure independently without exposing raw keys."""
-    from app.models import SystemLog
+    from app.config import get_settings
+    from app.models import EngineSetting, SystemLog
     from app.services.streaming.multistream import MultistreamManager
+
+    init_db()
+    s = get_settings()
+    monkeypatch.setattr(s, "twitch_stream_key", "")
+    monkeypatch.setattr(s, "youtube_stream_key", "")
+    with session_scope() as db:
+        for k in ("twitch_stream_key", "youtube_stream_key", "twitch_rtmp_enabled", "youtube_rtmp_enabled"):
+            row = db.get(EngineSetting, k)
+            if row:
+                db.delete(row)
 
     client = TestClient(app)
 

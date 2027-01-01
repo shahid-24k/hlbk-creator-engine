@@ -101,13 +101,14 @@ class MultistreamManager:
         src = input_rtmp or self.settings.rtmp_ingest_url
         targets: list[str] = []
 
+        slave_opts = "f=flv:flvflags=no_duration_filesize:use_fifo=1:fifo_options=attempt_recovery=1\\:drop_pkts_on_overflow=1:onfail=ignore"
         twitch_key = self.resolve_stream_key("twitch", db)
         if twitch_key and self.is_destination_enabled("twitch", db):
-            targets.append(f"[f=flv:onfail=ignore]rtmp://live.twitch.tv/app/{twitch_key}")
+            targets.append(f"[{slave_opts}]rtmp://live.twitch.tv/app/{twitch_key}")
 
         youtube_key = self.resolve_stream_key("youtube", db)
         if youtube_key and self.is_destination_enabled("youtube", db):
-            targets.append(f"[f=flv:onfail=ignore]rtmp://a.rtmp.youtube.com/live2/{youtube_key}")
+            targets.append(f"[{slave_opts}]rtmp://a.rtmp.youtube.com/live2/{youtube_key}")
 
         if not targets:
             return []
@@ -115,11 +116,12 @@ class MultistreamManager:
         return [
             "ffmpeg",
             "-fflags", "+genpts",
+            "-analyzeduration", "500000",
+            "-probesize", "500000",
             "-rw_timeout", "5000000",
             "-i", src,
             "-c:v", "copy",
             "-c:a", "copy",
-            "-flvflags", "no_duration_filesize",
             "-f", "tee",
             "-map", "0:v",
             "-map", "0:a",
