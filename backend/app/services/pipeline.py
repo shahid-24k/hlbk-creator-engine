@@ -128,6 +128,15 @@ def handle_render_short(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
         game_title=stream.game_title,
     )
 
+    from app.services.storage_s3 import upload_file_to_s3
+
+    stored_video = upload_file_to_s3(rendered["file_path"], f"clips/{Path(out_path).name}", "video/mp4") or rendered["file_path"]
+    stored_thumb = (
+        upload_file_to_s3(rendered["thumbnail_path"], f"thumbnails/{Path(thumb_path).name}", "image/jpeg")
+        if rendered["thumbnail_path"]
+        else ""
+    ) or rendered["thumbnail_path"]
+
     meta = generate_youtube_metadata(
         game_title=stream.game_title,
         event_label=hl.event_label,
@@ -143,8 +152,8 @@ def handle_render_short(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
         stream_id=stream.id,
         format_type="short_9_16",
         duration_sec=rendered["duration_sec"],
-        file_path=rendered["file_path"],
-        thumbnail_path=rendered["thumbnail_path"],
+        file_path=stored_video,
+        thumbnail_path=stored_thumb,
         content_hash=content_hash,
         title=meta["title"],
         description=meta["description"],
@@ -165,6 +174,13 @@ def handle_render_short(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
             job_type="publish_youtube",
             payload={"clip_id": clip.id},
             idempotency_key=f"publish_yt_clip_{clip.id}",
+            priority=5,
+        )
+        JobQueueManager.enqueue(
+            db,
+            job_type="publish_twitch",
+            payload={"clip_id": clip.id},
+            idempotency_key=f"publish_tw_clip_{clip.id}",
             priority=5,
         )
 
@@ -296,6 +312,57 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
     return {"publish_job_id": pub_job.id, **res}
 
 
+def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """Attempt real Twitch Clip creation via Helix API (never fakes offline VOD clips)."""
+    from app.services.integrations.twitch_client import TwitchClient
+
+    settings = get_settings()
+    clip_id = int(payload["clip_id"])
+    clip = db.get(GeneratedClip, clip_id)
+    if not clip:
+        raise ValueError(f"GeneratedClip #{clip_id} not found")
+    if clip.approval_status != "approved":
+        return {"skipped": True, "reason": f"Clip approval_status is {clip.approval_status}"}
+
+    existing_pub = db.scalar(
+        select(PublishJob).where(
+            PublishJob.clip_id == clip.id,
+            PublishJob.platform == "twitch",
+            PublishJob.status == "published",
+        )
+    )
+    if existing_pub:
+        return {"deduplicated": True, "publish_job_id": existing_pub.id, "external_url": existing_pub.external_url}
+
+    pub_job = PublishJob(clip_id=clip.id, platform="twitch", status="uploading", quota_cost=0)
+    db.add(pub_job)
+    db.flush()
+
+    if settings.dev_safe_mode:
+        pub_job.status = "skipped_safe_mode"
+        pub_job.error_message = "DEV_SAFE_MODE=true"
+        db.flush()
+        return {"publish_job_id": pub_job.id, "status": pub_job.status, "simulated": True}
+
+    twitch = TwitchClient()
+    res = asyncio.run(twitch.create_clip(db=db))
+    pub_job.status = res.get("status", "failed")
+    pub_job.external_video_id = res.get("clip_id")
+    pub_job.external_url = res.get("url")
+    if not res.get("created"):
+        pub_job.error_message = res.get("reason")
+    db.flush()
+
+    log_event(
+        db,
+        "INFO",
+        "twitch_publisher",
+        f"Twitch clip publish for clip #{clip.id}: {pub_job.status}",
+        {"clip_id": clip.id, "url": pub_job.external_url},
+    )
+    return {"publish_job_id": pub_job.id, **res}
+
+
 def handle_cleanup_storage(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     return StorageManager.cleanup_temp_files(db=db, max_age_hours=payload.get("max_age_hours"))
 
@@ -362,6 +429,7 @@ JOB_HANDLERS = {
     "render_short": handle_render_short,
     "render_compilation": handle_render_compilation,
     "publish_youtube": handle_publish_youtube,
+    "publish_twitch": handle_publish_twitch,
     "cleanup_storage": handle_cleanup_storage,
     "sync_twitch_vods": handle_sync_twitch_vods,
 }

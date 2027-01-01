@@ -51,6 +51,8 @@ class MultistreamManager:
             return self.settings.twitch_stream_key
         if dest_id == "youtube":
             return self.settings.youtube_stream_key
+        if dest_id == "youtube_vertical":
+            return self.settings.youtube_vertical_stream_key
         return ""
 
     def is_destination_enabled(self, dest_id: str, db: Session | None = None) -> bool:
@@ -63,6 +65,7 @@ class MultistreamManager:
     def get_destinations(self, db: Session | None = None) -> list[StreamDestination]:
         twitch_key = self.resolve_stream_key("twitch", db)
         youtube_key = self.resolve_stream_key("youtube", db)
+        yt_vert_key = self.resolve_stream_key("youtube_vertical", db)
 
         destinations = [
             StreamDestination(
@@ -78,7 +81,7 @@ class MultistreamManager:
             ),
             StreamDestination(
                 id="youtube",
-                name="YouTube Live",
+                name="YouTube Live (16:9 Horizontal)",
                 rtmp_url="rtmp://a.rtmp.youtube.com/live2",
                 stream_key_masked=mask_secret(youtube_key),
                 enabled=self.is_destination_enabled("youtube", db),
@@ -86,6 +89,17 @@ class MultistreamManager:
                 max_bitrate_kbps=9000,
                 target_fps=60,
                 target_resolution="1920x1080",
+            ),
+            StreamDestination(
+                id="youtube_vertical",
+                name="YouTube Live (9:16 Shorts Feed)",
+                rtmp_url="rtmp://a.rtmp.youtube.com/live2",
+                stream_key_masked=mask_secret(yt_vert_key),
+                enabled=self.is_destination_enabled("youtube_vertical", db),
+                configured=bool(yt_vert_key),
+                max_bitrate_kbps=4500,
+                target_fps=60,
+                target_resolution="1080x1920",
             ),
         ]
         destinations.extend(self._custom_destinations)
@@ -109,7 +123,10 @@ class MultistreamManager:
         if youtube_key and self.is_destination_enabled("youtube", db):
             targets.append(f"rtmp://a.rtmp.youtube.com/live2/{youtube_key}")
 
-        if not targets:
+        yt_vert_key = self.resolve_stream_key("youtube_vertical", db)
+        has_vertical = bool(yt_vert_key and self.is_destination_enabled("youtube_vertical", db))
+
+        if not targets and not has_vertical:
             return []
 
         cmd = [
@@ -126,5 +143,21 @@ class MultistreamManager:
                 "-flvflags", "no_duration_filesize",
                 "-f", "flv",
                 target_url,
+            ])
+        if has_vertical:
+            # HUD-safe 9:16 vertical transcode for YouTube Shorts live feed
+            cmd.extend([
+                "-vf", "split=2[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=10:1[b];[fg]scale=1080:-2[f];[b][f]overlay=(W-w)/2:(H-h)/2",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-b:v", "4000k",
+                "-maxrate", "4500k",
+                "-bufsize", "8000k",
+                "-g", "120",
+                "-c:a", "aac",
+                "-b:a", "128k",
+                "-flvflags", "no_duration_filesize",
+                "-f", "flv",
+                f"rtmp://a.rtmp.youtube.com/live2/{yt_vert_key}",
             ])
         return cmd

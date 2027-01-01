@@ -66,6 +66,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ restream_key, apply_to_obs }),
     }),
+  setupYouTubeDual: (title = "HLBK_24K Live Gameplay") =>
+    request<any>(`/api/streaming/youtube/setup-dual?title=${encodeURIComponent(title)}`, {
+      method: "POST",
+    }),
   syncTwitchVods: (limit = 3) =>
     request<any>(`/api/twitch/sync-vods?limit=${limit}`, { method: "POST" }),
   configureDestination: (destId: string, payload: { stream_key?: string; enabled?: boolean }) =>

@@ -33,6 +33,7 @@ from app.models import (
 from app.queue.manager import JobQueueManager
 from app.services.integrations.twitch_client import TwitchClient
 from app.services.integrations.youtube_client import YouTubeClient
+from app.services.integrations.youtube_live import YouTubeLiveManager
 from app.services.logging_service import log_event
 from app.services.pipeline import get_runtime_setting
 from app.services.storage_manager import StorageManager
@@ -470,11 +471,23 @@ def list_clips(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     def _to_media_url(path_str: str) -> str:
         if not path_str:
             return ""
+        if path_str.startswith("http://") or path_str.startswith("https://"):
+            return path_str
         try:
             rel = Path(path_str).resolve().relative_to(storage_root)
             return f"/media/{rel.as_posix()}"
         except Exception:
             return ""
+
+    clip_ids = [c.id for c in rows]
+    pub_rows = db.scalars(select(PublishJob).where(PublishJob.clip_id.in_(clip_ids))).all() if clip_ids else []
+    pubs_by_clip: dict[int, dict[str, Any]] = {}
+    for p in pub_rows:
+        pubs_by_clip.setdefault(p.clip_id, {})[p.platform] = {
+            "status": p.status,
+            "url": p.external_url,
+            "error": p.error_message,
+        }
 
     return [
         {
@@ -492,6 +505,7 @@ def list_clips(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
             "has_twitch_cta": c.has_twitch_cta,
             "approval_status": c.approval_status,
             "publish_status": c.publish_status,
+            "platforms": pubs_by_clip.get(c.id, {}),
             "file_size_mb": round(c.file_size_bytes / (1024 ** 2), 2),
             "created_at": c.created_at.isoformat(),
         }
@@ -506,6 +520,7 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
         raise HTTPException(status_code=404, detail="Clip not found")
     clip.approval_status = "approved"
     job_id = None
+    twitch_job_id = None
     if auto_publish:
         clip.publish_status = "queued"
         job = JobQueueManager.enqueue(
@@ -516,8 +531,21 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
             priority=4,
         )
         job_id = job.id
+        tw_job = JobQueueManager.enqueue(
+            db,
+            job_type="publish_twitch",
+            payload={"clip_id": clip.id},
+            idempotency_key=f"publish_tw_clip_{clip.id}",
+            priority=5,
+        )
+        twitch_job_id = tw_job.id
     db.commit()
-    return {"clip_id": clip.id, "approval_status": clip.approval_status, "publish_job_id": job_id}
+    return {
+        "clip_id": clip.id,
+        "approval_status": clip.approval_status,
+        "publish_job_id": job_id,
+        "twitch_publish_job_id": twitch_job_id,
+    }
 
 
 @app.post("/api/clips/{clip_id}/reject")
@@ -597,6 +625,7 @@ class DestinationConfigRequest(BaseModel):
 async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     ms = MultistreamManager()
     twitch = TwitchClient()
+    yt_live = YouTubeLiveManager()
     restream_row = db.get(EngineSetting, "restream_stream_key")
     restream_key = restream_row.value if restream_row else ""
     return {
@@ -609,7 +638,23 @@ async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
         },
         "destinations": [d.to_dict() for d in ms.get_destinations(db)],
         "twitch": await twitch.get_channel_status(),
+        "youtube_live": await yt_live.get_live_status(db),
     }
+
+
+@app.post("/api/streaming/youtube/setup-dual")
+async def setup_youtube_dual_broadcasts(
+    title: str = "HLBK_24K Live Gameplay",
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Idempotently create/reuse 1 horizontal (16:9) + 1 vertical (9:16) YouTube Live broadcast."""
+    if get_settings().dev_safe_mode:
+        raise HTTPException(
+            status_code=403,
+            detail="Blocked by DEV_SAFE_MODE=true (disable DEV_SAFE_MODE to create live YouTube broadcasts)",
+        )
+    yt_live = YouTubeLiveManager()
+    return await yt_live.ensure_dual_broadcasts(db, title_base=title)
 
 
 class RestreamConfigRequest(BaseModel):
@@ -661,7 +706,7 @@ def configure_streaming_destination(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Independently configure Twitch or YouTube RTMP stream key and enabled state."""
-    if dest_id not in ("twitch", "youtube"):
+    if dest_id not in ("twitch", "youtube", "youtube_vertical"):
         raise HTTPException(status_code=404, detail=f"Unsupported destination: {dest_id}")
 
     if req.stream_key is not None:

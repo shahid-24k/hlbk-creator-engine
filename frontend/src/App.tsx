@@ -251,7 +251,35 @@ export default function App() {
                 {/* Connections + Automation Controls */}
                 <div className="grid md:grid-cols-3 gap-4">
                   {/* Twitch Status */}
-                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                  {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
                 <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
                   <div className="flex justify-between items-center">
                     <div>
@@ -319,7 +347,35 @@ export default function App() {
                   </div>
 
                   {/* YouTube Status */}
-                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                  {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
                 <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
                   <div className="flex justify-between items-center">
                     <div>
@@ -402,7 +458,35 @@ export default function App() {
                   </div>
 
                   {/* Automation Controls */}
-                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                  {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
                 <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
                   <div className="flex justify-between items-center">
                     <div>
@@ -709,6 +793,26 @@ export default function App() {
                         </div>
                         <h3 className="text-sm font-semibold text-white line-clamp-2">{c.title}</h3>
                         <p className="text-[11px] text-slate-400 line-clamp-2">{c.pinned_comment}</p>
+                        {c.platforms && (
+                          <div className="flex flex-wrap gap-1.5 pt-1 text-[10px]">
+                            {c.platforms.youtube && (
+                              <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/25">
+                                YT: {c.platforms.youtube.status}
+                                {c.platforms.youtube.url && (
+                                  <> • <a href={c.platforms.youtube.url} target="_blank" rel="noreferrer" className="underline">Watch</a></>
+                                )}
+                              </span>
+                            )}
+                            {c.platforms.twitch && (
+                              <span className="px-2 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-500/25">
+                                Twitch: {c.platforms.twitch.status}
+                                {c.platforms.twitch.url && (
+                                  <> • <a href={c.platforms.twitch.url} target="_blank" rel="noreferrer" className="underline">Clip</a></>
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 pt-2">
                         <button
@@ -811,6 +915,34 @@ export default function App() {
 
             {tab === "streaming" && streaming && (
               <div className="grid md:grid-cols-2 gap-4">
+                {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
                 <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
                   <div className="flex justify-between items-center">
@@ -888,6 +1020,34 @@ export default function App() {
                     <button onClick={api.obsStop} className="px-3 py-1.5 rounded-lg bg-rose-600/20 text-rose-300 text-xs">
                       Stop Stream
                     </button>
+                  </div>
+                </div>
+
+                {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
                   </div>
                 </div>
 
@@ -1008,7 +1168,35 @@ export default function App() {
             {tab === "system" && health && (
               <div className="space-y-6">
                 <div className="grid md:grid-cols-2 gap-4">
-                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                  {/* Live Broadcast Status Matrix: Twitch + YouTube 16:9 + YouTube 9:16 + Restream */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 md:col-span-2">
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Twitch (hlbk_24k • 16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.twitch?.is_live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.twitch?.is_live ? "LIVE" : "Offline"}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Horizontal (16:9)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.horizontal?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.horizontal?.live ? "LIVE" : (streaming.youtube_live?.horizontal?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">YouTube Vertical (9:16 Shorts)</div>
+                    <div className={`text-sm font-semibold ${streaming.youtube_live?.vertical?.live ? "text-emerald-300" : "text-slate-200"}`}>
+                      {streaming.youtube_live?.vertical?.live ? "LIVE" : (streaming.youtube_live?.vertical?.status || "Offline")}
+                    </div>
+                  </div>
+                  <div className="glass-panel rounded-xl p-4 space-y-1">
+                    <div className="text-[11px] text-slate-400">Restream Cloud Relay</div>
+                    <div className={`text-sm font-semibold ${streaming.restream?.configured ? "text-emerald-300" : "text-amber-300"}`}>
+                      {streaming.restream?.configured ? "Configured" : "Key Needed"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
                 <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
                   <div className="flex justify-between items-center">
                     <div>

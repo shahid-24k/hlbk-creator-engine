@@ -68,6 +68,14 @@ class Settings(BaseSettings):
     rtmp_ingest_url: str = "rtmp://localhost:1935/live/hlbk_stream"
     twitch_stream_key: str = ""
     youtube_stream_key: str = ""
+    youtube_vertical_stream_key: str = ""
+
+    # Optional S3 / Cloudflare R2 Persistent Cloud Storage
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_public_base_url: str = ""
 
     # Twitch API
     twitch_client_id: str = ""
