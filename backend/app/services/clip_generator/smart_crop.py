@@ -12,7 +12,13 @@ def compute_smart_crop_x(
     target_aspect: float = 9.0 / 16.0,
 ) -> int:
     """Compute smoothed horizontal crop offset (in pixels) that tracks gameplay action."""
-    cap = cv2.VideoCapture(video_path)
+    from pathlib import Path
+
+    vp = Path(video_path)
+    if not vp.is_file() or vp.stat().st_size == 0:
+        return 0
+
+    cap = cv2.VideoCapture(str(vp), cv2.CAP_FFMPEG)
     if not cap.isOpened():
         return 0
 

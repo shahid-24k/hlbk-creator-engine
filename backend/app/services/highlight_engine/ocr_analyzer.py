@@ -45,10 +45,16 @@ def analyze_hud_ocr(
     scores = np.zeros(total_secs, dtype=np.float32)
     labels: dict[int, str] = {}
 
+    from pathlib import Path
+
     if not enabled:
         return OCRTimeline(per_sec_scores=scores, labels_by_sec=labels)
 
-    cap = cv2.VideoCapture(video_path)
+    vp = Path(video_path)
+    if not vp.is_file() or vp.stat().st_size == 0:
+        return OCRTimeline(per_sec_scores=scores, labels_by_sec=labels)
+
+    cap = cv2.VideoCapture(str(vp), cv2.CAP_FFMPEG)
     if not cap.isOpened():
         return OCRTimeline(per_sec_scores=scores, labels_by_sec=labels)
 
@@ -61,10 +67,13 @@ def analyze_hud_ocr(
     frame_idx = 0
 
     while True:
-        ret, frame = cap.read()
-        if not ret:
+        if not cap.grab():
             break
         if frame_idx % step == 0:
+            ret, frame = cap.retrieve()
+            if not ret or frame is None:
+                frame_idx += 1
+                continue
             sec_idx = min(total_secs - 1, int(frame_idx / fps))
             h, w = frame.shape[:2]
             # Focus on top 22% (scoreboard/killfeed) and center banner (30%-55%)

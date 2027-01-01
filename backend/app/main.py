@@ -44,33 +44,27 @@ from app.worker import run_once
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    import threading
-    import time
+    import subprocess
 
     settings = get_settings()
     settings.ensure_directories()
     init_db()
 
-    stop_event = threading.Event()
-    worker_thread = None
+    worker_proc = None
     if settings.embedded_worker:
-        def _loop():
-            while not stop_event.is_set():
-                try:
-                    if not run_once("embedded-worker"):
-                        stop_event.wait(3.0)
-                except Exception:
-                    stop_event.wait(5.0)
-
-        worker_thread = threading.Thread(target=_loop, daemon=True)
-        worker_thread.start()
+        # Run worker in a separate OS process so OpenCV/FFmpeg CPU work never holds uvicorn's GIL
+        # or blocks Render's 5-second HTTP /api/health checks.
+        worker_proc = subprocess.Popen([sys.executable, "-m", "app.worker"])
 
     try:
         yield
     finally:
-        stop_event.set()
-        if worker_thread is not None:
-            worker_thread.join(timeout=2.0)
+        if worker_proc is not None and worker_proc.poll() is None:
+            worker_proc.terminate()
+            try:
+                worker_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                worker_proc.kill()
 
 
 app = FastAPI(

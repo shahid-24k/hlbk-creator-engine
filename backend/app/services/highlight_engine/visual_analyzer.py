@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -18,9 +19,14 @@ class VisualTimeline:
 
 def analyze_visual_intensity(video_path: str, sample_fps: float = 2.0) -> VisualTimeline:
     """Analyze motion energy, luminance/color flashes, and scene cuts per second."""
-    cap = cv2.VideoCapture(video_path)
+    vp = Path(video_path)
+    if not vp.is_file() or vp.stat().st_size == 0:
+        raise ValueError(f"Video file missing or empty: {video_path}")
+
+    # Force CAP_FFMPEG so OpenCV never falls back to CAP_IMAGES (icvExtractPattern)
+    cap = cv2.VideoCapture(str(vp), cv2.CAP_FFMPEG)
     if not cap.isOpened():
-        raise ValueError(f"Unable to open video file: {video_path}")
+        raise ValueError(f"Unable to open video file with FFmpeg backend: {video_path}")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -39,11 +45,14 @@ def analyze_visual_intensity(video_path: str, sample_fps: float = 2.0) -> Visual
     frame_idx = 0
 
     while True:
-        ret, frame = cap.read()
-        if not ret:
+        if not cap.grab():
             break
 
         if frame_idx % step == 0:
+            ret, frame = cap.retrieve()
+            if not ret or frame is None:
+                frame_idx += 1
+                continue
             sec_idx = min(total_secs - 1, int(frame_idx / fps))
             small = cv2.resize(frame, (320, 180))
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)

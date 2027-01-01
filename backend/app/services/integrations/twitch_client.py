@@ -12,6 +12,8 @@ class TwitchClient:
     """Official Twitch Helix API integration for hlbk_24k."""
 
     BASE_URL = "https://api.twitch.tv/helix"
+    _cached_app_token: str = ""
+    _cached_app_token_exp: float = 0.0
 
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -68,9 +70,21 @@ class TwitchClient:
             resp.raise_for_status()
             return resp.json()
 
-    async def _get_app_token(self) -> str:
-        if self.settings.twitch_access_token:
+    async def _get_app_token(self, force_refresh: bool = False) -> str:
+        import time
+
+        if self.settings.twitch_access_token and not force_refresh:
             return self.settings.twitch_access_token
+
+        now = time.time()
+        if not force_refresh and TwitchClient._cached_app_token and now < TwitchClient._cached_app_token_exp:
+            return TwitchClient._cached_app_token
+
+        if not (self.settings.twitch_client_id and self.settings.twitch_client_secret):
+            if self.settings.twitch_access_token:
+                return self.settings.twitch_access_token
+            raise RuntimeError("Twitch client credentials not configured")
+
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 "https://id.twitch.tv/oauth2/token",
@@ -81,10 +95,15 @@ class TwitchClient:
                 },
             )
             resp.raise_for_status()
-            return resp.json()["access_token"]
+            data = resp.json()
+            token = data["access_token"]
+            expires_in = int(data.get("expires_in", 3600))
+            TwitchClient._cached_app_token = token
+            TwitchClient._cached_app_token_exp = now + max(60, expires_in - 120)
+            return token
 
-    async def _headers(self) -> dict[str, str]:
-        token = await self._get_app_token()
+    async def _headers(self, force_refresh: bool = False) -> dict[str, str]:
+        token = await self._get_app_token(force_refresh=force_refresh)
         return {
             "Client-ID": self.settings.twitch_client_id,
             "Authorization": f"Bearer {token}",
@@ -105,31 +124,59 @@ class TwitchClient:
                 "title": "Configure TWITCH_CLIENT_ID & TWITCH_CLIENT_SECRET for live Helix telemetry",
             }
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            headers = await self._headers()
-            user_resp = await client.get(f"{self.BASE_URL}/users", params={"login": login}, headers=headers)
-            user_resp.raise_for_status()
-            users = user_resp.json().get("data", [])
-            if not users:
-                return {"configured": True, "channel": login, "url": self.settings.twitch_url, "is_live": False, "error": "User not found"}
-            user = users[0]
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                headers = await self._headers()
+                user_resp = await client.get(f"{self.BASE_URL}/users", params={"login": login}, headers=headers)
+                if user_resp.status_code == 401 and self.settings.twitch_client_secret:
+                    headers = await self._headers(force_refresh=True)
+                    user_resp = await client.get(f"{self.BASE_URL}/users", params={"login": login}, headers=headers)
+                user_resp.raise_for_status()
+                users = user_resp.json().get("data", [])
+                if not users:
+                    return {"configured": True, "channel": login, "url": self.settings.twitch_url, "is_live": False, "error": "User not found"}
+                user = users[0]
 
-            stream_resp = await client.get(f"{self.BASE_URL}/streams", params={"user_id": user["id"]}, headers=headers)
-            stream_resp.raise_for_status()
-            streams = stream_resp.json().get("data", [])
-            live = streams[0] if streams else None
+                stream_resp = await client.get(f"{self.BASE_URL}/streams", params={"user_id": user["id"]}, headers=headers)
+                stream_resp.raise_for_status()
+                streams = stream_resp.json().get("data", [])
+                live = streams[0] if streams else None
+                return {
+                    "configured": True,
+                    "mode": "live",
+                    "user_id": user["id"],
+                    "channel": login,
+                    "display_name": user.get("display_name", login),
+                    "url": self.settings.twitch_url,
+                    "is_live": bool(live),
+                    "game_name": live.get("game_name") if live else "Offline",
+                    "viewer_count": live.get("viewer_count", 0) if live else 0,
+                    "title": live.get("title", "") if live else "",
+                    "started_at": live.get("started_at") if live else None,
+                }
+        except httpx.HTTPStatusError as exc:
             return {
                 "configured": True,
-                "mode": "live",
-                "user_id": user["id"],
+                "mode": "error",
                 "channel": login,
-                "display_name": user.get("display_name", login),
                 "url": self.settings.twitch_url,
-                "is_live": bool(live),
-                "game_name": live.get("game_name") if live else "Offline",
-                "viewer_count": live.get("viewer_count", 0) if live else 0,
-                "title": live.get("title", "") if live else "",
-                "started_at": live.get("started_at") if live else None,
+                "is_live": False,
+                "game_name": "Unavailable",
+                "viewer_count": 0,
+                "title": "",
+                "error": f"Twitch OAuth/Helix HTTP {exc.response.status_code}",
+            }
+        except Exception as exc:
+            return {
+                "configured": True,
+                "mode": "error",
+                "channel": login,
+                "url": self.settings.twitch_url,
+                "is_live": False,
+                "game_name": "Unavailable",
+                "viewer_count": 0,
+                "title": "",
+                "error": f"Twitch API error: {type(exc).__name__}",
             }
 
     async def get_recent_vods(self, limit: int = 10) -> list[dict[str, Any]]:
