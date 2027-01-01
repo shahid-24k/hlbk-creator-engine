@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import get_settings, mask_secret
 from app.database import get_db, init_db
 from app.models import (
     BackgroundJob,
@@ -387,14 +387,16 @@ async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db
     if msg_type == "notification":
         sub_type = payload.get("subscription", {}).get("type", "")
         if sub_type == "stream.offline":
+            # Delay 90s so Twitch finishes publishing the archive VOD before we query /helix/videos
             job = JobQueueManager.enqueue(
                 db,
                 job_type="sync_twitch_vods",
-                payload={"limit": 3, "source": "eventsub_offline"},
+                payload={"limit": 3, "source": "eventsub_offline", "msg_id": msg_id or "latest"},
                 idempotency_key=f"eventsub_vod_{msg_id or 'latest'}",
                 priority=2,
+                delay_seconds=90,
             )
-            log_event(db, "INFO", "twitch_eventsub", f"Stream offline received; queued VOD sync job #{job.id}")
+            log_event(db, "INFO", "twitch_eventsub", f"Stream offline received; scheduled VOD sync job #{job.id} (+90s)")
             db.commit()
             return {"received": True, "job_id": job.id}
 
@@ -601,11 +603,60 @@ class DestinationConfigRequest(BaseModel):
 async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     ms = MultistreamManager()
     twitch = TwitchClient()
+    restream_row = db.get(EngineSetting, "restream_stream_key")
+    restream_key = restream_row.value if restream_row else ""
     return {
         "obs": await get_effective_obs_health(),
         "rtmp_ingest_url": settings.rtmp_ingest_url,
+        "restream": {
+            "configured": bool(restream_key),
+            "rtmp_server": "rtmp://live.restream.io/live",
+            "key_masked": mask_secret(restream_key),
+        },
         "destinations": [d.to_dict() for d in ms.get_destinations(db)],
         "twitch": await twitch.get_channel_status(),
+    }
+
+
+class RestreamConfigRequest(BaseModel):
+    restream_key: str
+    apply_to_obs: bool = True
+
+
+@app.post("/api/streaming/restream")
+async def configure_restream_ingest(
+    req: RestreamConfigRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Configure cloud Restream.io RTMP ingest (zero local FFmpeg relay required)."""
+    key_clean = req.restream_key.strip()
+    if not key_clean or any(c.isspace() for c in key_clean) or "://" in key_clean or len(key_clean) < 8:
+        raise HTTPException(status_code=400, detail="Invalid Restream stream key")
+
+    row = db.get(EngineSetting, "restream_stream_key")
+    if not row:
+        db.add(EngineSetting(key="restream_stream_key", value=key_clean))
+    else:
+        row.value = key_clean
+
+    obs_applied = False
+    if req.apply_to_obs:
+        try:
+            await dispatch_obs_command(
+                "configure_rtmp",
+                {"server": "rtmp://live.restream.io/live", "key": key_clean},
+            )
+            obs_applied = True
+        except Exception:
+            obs_applied = False
+
+    log_event(db, "INFO", "multistream", f"Configured Restream cloud ingest (obs_applied={obs_applied})")
+    db.commit()
+    return {
+        "configured": True,
+        "rtmp_server": "rtmp://live.restream.io/live",
+        "key_masked": mask_secret(key_clean),
+        "obs_applied": obs_applied,
     }
 
 

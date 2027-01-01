@@ -44,6 +44,7 @@ export default function App() {
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [streamKeyDrafts, setStreamKeyDrafts] = useState<Record<string, string>>({});
+  const [restreamDraft, setRestreamDraft] = useState("");
 
   const loadAll = async () => {
     try {
@@ -204,6 +205,19 @@ export default function App() {
             {busyMsg}
           </div>
         )}
+        {overview && overview.kpis.queued_jobs > 0 && (
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-xs flex items-center justify-between">
+            <span>
+              Autonomous Cloud Pipeline Active: <strong>{overview.kpis.queued_jobs}</strong> job(s) queued or processing in the cloud.
+            </span>
+            <button
+              onClick={() => setTab("publishing")}
+              className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 font-medium transition"
+            >
+              View Queue
+            </button>
+          </div>
+        )}
 
         {loading && !overview ? (
           <div className="text-sm text-slate-400 py-12 text-center">Loading HLBK Creator Engine...</div>
@@ -237,7 +251,51 @@ export default function App() {
                 {/* Connections + Automation Controls */}
                 <div className="grid md:grid-cols-3 gap-4">
                   {/* Twitch Status */}
-                  <div className="glass-panel rounded-xl p-5 space-y-3">
+                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
+                    </button>
+                  </div>
+                </div>
+
+                <div className="glass-panel rounded-xl p-5 space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-semibold">
                         <Twitch className="w-4 h-4 text-purple-400" />
@@ -261,7 +319,51 @@ export default function App() {
                   </div>
 
                   {/* YouTube Status */}
-                  <div className="glass-panel rounded-xl p-5 space-y-3">
+                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
+                    </button>
+                  </div>
+                </div>
+
+                <div className="glass-panel rounded-xl p-5 space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-semibold">
                         <Youtube className="w-4 h-4 text-rose-400" />
@@ -300,7 +402,51 @@ export default function App() {
                   </div>
 
                   {/* Automation Controls */}
-                  <div className="glass-panel rounded-xl p-5 space-y-3">
+                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
+                    </button>
+                  </div>
+                </div>
+
+                <div className="glass-panel rounded-xl p-5 space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-semibold">
                         <Settings className="w-4 h-4 text-violet-400" />
@@ -324,7 +470,35 @@ export default function App() {
                       </div>
                       <div className="flex items-center justify-between text-slate-400">
                         <span>Auto-Render Shorts</span>
-                        <span className="text-slate-200">{overview.runtime.auto_render ? "Enabled" : "Disabled"}</span>
+                        <button
+                          onClick={async () => {
+                            await api.updateSettings({ auto_render: !overview.runtime.auto_render });
+                            await loadAll();
+                          }}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                            overview.runtime.auto_render
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-slate-700/60 text-slate-300"
+                          }`}
+                        >
+                          {overview.runtime.auto_render ? "Enabled" : "Disabled"}
+                        </button>
+                      </div>
+                      <div className="flex items-center justify-between text-slate-400">
+                        <span>Auto-Compilation (16:9)</span>
+                        <button
+                          onClick={async () => {
+                            await api.updateSettings({ auto_compilation: !overview.runtime.auto_compilation });
+                            await loadAll();
+                          }}
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                            overview.runtime.auto_compilation
+                              ? "bg-emerald-500/20 text-emerald-300"
+                              : "bg-slate-700/60 text-slate-300"
+                          }`}
+                        >
+                          {overview.runtime.auto_compilation ? "Enabled" : "Disabled"}
+                        </button>
                       </div>
                       <div className="flex items-center justify-between text-slate-400">
                         <span>OBS WebSocket</span>
@@ -432,7 +606,23 @@ export default function App() {
 
                 {/* Streams Table */}
                 <div className="glass-panel rounded-xl p-5">
-                  <h2 className="text-sm font-semibold mb-3">Recent Streams & Recordings</h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                    <h2 className="text-sm font-semibold">Recent Streams & Recordings</h2>
+                    <button
+                      onClick={async () => {
+                        setBusyMsg("Queueing Twitch VOD sync for hlbk_24k...");
+                        try {
+                          await api.syncTwitchVods(3);
+                          await loadAll();
+                        } finally {
+                          setBusyMsg(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-purple-600/25 hover:bg-purple-600/35 border border-purple-500/30 text-purple-200 text-xs font-medium transition"
+                    >
+                      Sync Twitch VODs Now
+                    </button>
+                  </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-xs text-left">
                       <thead className="text-slate-400 border-b border-white/10">
@@ -621,6 +811,50 @@ export default function App() {
 
             {tab === "streaming" && streaming && (
               <div className="grid md:grid-cols-2 gap-4">
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
+                    </button>
+                  </div>
+                </div>
+
                 <div className="glass-panel rounded-xl p-5 space-y-3">
                   <div className="flex justify-between items-center">
                     <h2 className="text-sm font-semibold">OBS Studio Controller</h2>
@@ -653,6 +887,50 @@ export default function App() {
                     </button>
                     <button onClick={api.obsStop} className="px-3 py-1.5 rounded-lg bg-rose-600/20 text-rose-300 text-xs">
                       Stop Stream
+                    </button>
+                  </div>
+                </div>
+
+                {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
                     </button>
                   </div>
                 </div>
@@ -730,7 +1008,51 @@ export default function App() {
             {tab === "system" && health && (
               <div className="space-y-6">
                 <div className="grid md:grid-cols-2 gap-4">
-                  <div className="glass-panel rounded-xl p-5 space-y-3">
+                  {/* Cloud Restream.io Multistreaming (Zero Local FFmpeg Relay) */}
+                <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <h2 className="text-sm font-semibold">Cloud Multistream (Restream.io — Zero Local Relay)</h2>
+                      <p className="text-xs text-slate-400">
+                        OBS sends one stream to <code className="text-violet-300">rtmp://live.restream.io/live</code>; Restream distributes to Twitch (hlbk_24k) + YouTube Live in the cloud.
+                      </p>
+                    </div>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full ${streaming.restream?.configured ? "bg-emerald-500/20 text-emerald-300" : "bg-amber-500/20 text-amber-300"}`}>
+                      {streaming.restream?.configured ? `Configured (${streaming.restream.key_masked})` : "Key Needed"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="password"
+                      autoComplete="off"
+                      placeholder={streaming.restream?.configured ? "Paste new Restream key to update & apply to OBS" : "Paste your Restream.io Stream Key"}
+                      value={restreamDraft}
+                      onChange={(e) => setRestreamDraft(e.target.value)}
+                      className="flex-1 min-w-[240px] bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                    />
+                    <button
+                      onClick={async () => {
+                        const k = restreamDraft.trim();
+                        if (!k) return;
+                        setBusyMsg("Saving Restream key and updating OBS...");
+                        try {
+                          const res = await api.configureRestream(k, true);
+                          setRestreamDraft("");
+                          setBusyMsg(res.obs_applied ? "Restream key saved and applied to OBS Studio!" : "Restream key saved. Paste it in OBS Settings -> Stream -> Restream.io.");
+                          await loadAll();
+                        } finally {
+                          setTimeout(() => setBusyMsg(null), 4000);
+                        }
+                      }}
+                      disabled={!restreamDraft.trim()}
+                      className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+                    >
+                      Save & Apply to OBS
+                    </button>
+                  </div>
+                </div>
+
+                <div className="glass-panel rounded-xl p-5 space-y-3">
                     <div className="flex justify-between items-center">
                       <h2 className="text-sm font-semibold">Storage & Cleanup</h2>
                       <button

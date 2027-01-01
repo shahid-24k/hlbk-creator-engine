@@ -342,6 +342,18 @@ def handle_sync_twitch_vods(db: Session, payload: dict[str, Any]) -> dict[str, A
         ingested.append(stream.id)
 
     log_event(db, "INFO", "twitch_sync", f"Synced {len(ingested)} new Twitch VODs for {settings.twitch_channel}")
+
+    # If triggered by stream.offline and Twitch hasn't finalized the archive VOD yet, schedule one retry
+    if not ingested and payload.get("source") == "eventsub_offline" and not payload.get("retry_done"):
+        JobQueueManager.enqueue(
+            db,
+            job_type="sync_twitch_vods",
+            payload={"limit": limit, "source": "eventsub_offline", "retry_done": True},
+            idempotency_key=f"eventsub_vod_retry_{payload.get('msg_id', 'latest')}",
+            priority=3,
+            delay_seconds=120,
+        )
+
     return {"synced_stream_ids": ingested}
 
 

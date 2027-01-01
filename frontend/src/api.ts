@@ -60,6 +60,14 @@ export const api = {
 
   obsStart: () => request<any>("/api/streaming/obs/start", { method: "POST" }),
   obsStop: () => request<any>("/api/streaming/obs/stop", { method: "POST" }),
+  configureRestream: (restream_key: string, apply_to_obs = true) =>
+    request<any>("/api/streaming/restream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ restream_key, apply_to_obs }),
+    }),
+  syncTwitchVods: (limit = 3) =>
+    request<any>(`/api/twitch/sync-vods?limit=${limit}`, { method: "POST" }),
   configureDestination: (destId: string, payload: { stream_key?: string; enabled?: boolean }) =>
     request<any>(`/api/streaming/destinations/${destId}`, {
       method: "POST",

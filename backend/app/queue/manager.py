@@ -28,8 +28,10 @@ class JobQueueManager:
         idempotency_key: str,
         priority: int = 5,
         max_attempts: int | None = None,
+        delay_seconds: int = 0,
     ) -> BackgroundJob:
         settings = get_settings()
+        run_at = utcnow() + timedelta(seconds=max(0, delay_seconds))
         existing = db.scalar(
             select(BackgroundJob).where(BackgroundJob.idempotency_key == idempotency_key)
         )
@@ -40,7 +42,7 @@ class JobQueueManager:
             existing.status = "queued"
             existing.attempts = 0
             existing.last_error = None
-            existing.next_run_at = utcnow()
+            existing.next_run_at = run_at
             existing.payload_json = json.dumps(payload)
             db.flush()
             return existing
@@ -52,7 +54,7 @@ class JobQueueManager:
             status="queued",
             priority=priority,
             max_attempts=max_attempts or settings.job_max_attempts,
-            next_run_at=utcnow(),
+            next_run_at=run_at,
         )
         db.add(job)
         db.flush()
