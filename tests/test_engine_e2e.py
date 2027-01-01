@@ -369,6 +369,10 @@ def test_youtube_oauth_flow_success_failure_invalid_and_expired_state(monkeypatc
     yt_step = next(st for st in setup_resp["steps"] if st["id"] == "youtube")
     assert yt_step["configured"] is True
 
+    ov_resp = client.get("/api/overview").json()
+    assert ov_resp["config"]["youtube_configured"] is True
+    assert ov_resp["youtube"]["configured"] is True
+
 
 def test_obs_bridge_auth_heartbeat_command_and_disconnect(monkeypatch):
     """Verify outbound OBS bridge WebSocket auth, live health telemetry, command relay, and disconnect."""
@@ -495,6 +499,7 @@ def test_rtmp_destinations_independent_config_and_secret_masking():
     # 4. Verify tee command targets ONLY enabled destination and logs never contain raw keys
     with session_scope() as db:
         cmd = MultistreamManager().build_ffmpeg_tee_command(db=db)
+        assert "-re" not in cmd
         joined = " ".join(cmd)
         assert yt_secret in joined
         assert tw_secret not in joined

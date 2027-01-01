@@ -114,11 +114,12 @@ class MultistreamManager:
 
         return [
             "ffmpeg",
-            "-re",
+            "-fflags", "+genpts",
             "-rw_timeout", "5000000",
             "-i", src,
             "-c:v", "copy",
             "-c:a", "copy",
+            "-flvflags", "no_duration_filesize",
             "-f", "tee",
             "-map", "0:v",
             "-map", "0:a",

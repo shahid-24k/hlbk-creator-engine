@@ -149,8 +149,12 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     queued_jobs = db.scalar(select(func.count(BackgroundJob.id)).where(BackgroundJob.status.in_(["queued", "running"]))) or 0
     failed_jobs = db.scalar(select(func.count(BackgroundJob.id)).where(BackgroundJob.status == "dead_letter")) or 0
 
+    cfg_summary = settings.safe_summary()
+    yt_ready = yt.has_refresh_token(db)
+    cfg_summary["youtube_configured"] = yt_ready
+
     return {
-        "config": settings.safe_summary(),
+        "config": cfg_summary,
         "runtime": {
             "publishing_mode": get_runtime_setting(db, "publishing_mode", settings.publishing_mode),
             "auto_render": get_runtime_setting(db, "auto_render", "true") == "true",
@@ -166,7 +170,7 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
         },
         "twitch": twitch_status,
         "youtube": {
-            "configured": yt.has_refresh_token(db),
+            "configured": yt_ready,
             "quota": yt_quota,
         },
         "obs": obs_health,

@@ -200,7 +200,8 @@ class TwitchClient:
         out.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
             "yt-dlp",
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--no-part",
+            "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
             "--merge-output-format", "mp4",
             "-o", str(out),
             vod_url,
