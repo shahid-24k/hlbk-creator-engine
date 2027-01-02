@@ -1005,19 +1005,23 @@ def test_publish_two_phase_commit_crash_retry_and_manual_review(monkeypatch, tmp
         assert res2["status"] == "manual_review"
     assert calls["c2"] == 0
 
-    # 3. Definite failure -> marked failed, then retryable and succeeds
-    async def _fail_then_ok(*a, **kw):
+    # 3. Definite failure (4xx) -> marked failed, then retryable and succeeds
+    import httpx
+    req_dummy = httpx.Request("POST", "https://www.googleapis.com/upload/youtube/v3/videos")
+    resp_400 = httpx.Response(400, request=req_dummy)
+
+    async def _fail_4xx_then_ok(*a, **kw):
         calls["c3"] += 1
         if calls["c3"] == 1:
-            raise RuntimeError("502 Bad Gateway")
+            raise httpx.HTTPStatusError("400 Bad Request", request=req_dummy, response=resp_400)
         return {
             "simulated": False, "status": "published", "external_video_id": "yt_ok_3",
             "external_url": "https://youtube.com/watch?v=yt_ok_3", "pinned_comment_posted": True, "quota_cost": 1650,
         }
 
-    monkeypatch.setattr(YouTubeClient, "upload_video", _fail_then_ok)
+    monkeypatch.setattr(YouTubeClient, "upload_video", _fail_4xx_then_ok)
     with session_scope() as db:
-        with pytest.raises(RuntimeError, match="502 Bad Gateway"):
+        with pytest.raises(httpx.HTTPStatusError):
             handle_publish_youtube(db, {"clip_id": c3_id})
         pj3 = db.query(PublishJob).filter_by(clip_id=c3_id, platform="youtube").first()
         assert pj3.status == "failed"
@@ -1025,3 +1029,85 @@ def test_publish_two_phase_commit_crash_retry_and_manual_review(monkeypatch, tmp
         res3 = handle_publish_youtube(db, {"clip_id": c3_id})
         assert res3["status"] == "published"
     assert calls["c3"] == 2
+
+
+def test_publish_timeout_manual_review_and_concurrent_first_attempts(monkeypatch, tmp_path: Path):
+    """Verify: (1) timeout after send -> manual_review with 1 API call only,
+    (2) two concurrent first attempts publish only once."""
+    import asyncio
+    import concurrent.futures
+    import httpx
+    from app.config import get_settings
+    from app.models import GeneratedClip, PublishJob, StreamSession
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.services.pipeline import handle_publish_twitch, handle_publish_youtube
+
+    init_db()
+    s = get_settings()
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+
+    clip_file = tmp_path / "p2_conc.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+
+    import uuid
+    uid = uuid.uuid4().hex[:8]
+    with session_scope() as db:
+        st = StreamSession(external_id=f"twitch_vod_{uid}", title="S3", game_title="G", source_type="twitch_vod", source_path=str(clip_file))
+        db.add(st)
+        db.flush()
+        c_timeout = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash=f"timeout_c1_{uid}", title="CT",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        c_conc = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash=f"conc_c2_{uid}", title="CC",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        db.add_all([c_timeout, c_conc])
+        db.flush()
+        ct_id, cc_id = c_timeout.id, c_conc.id
+
+    # 1. Timeout after send on Twitch -> manual_review, no automatic retry, 1 API call only
+    tw_calls = {"n": 0}
+    async def _tw_timeout(*a, **kw):
+        tw_calls["n"] += 1
+        raise httpx.ReadTimeout("timed out after send")
+
+    monkeypatch.setattr(TwitchClient, "create_clip_from_vod", _tw_timeout)
+    with session_scope() as db:
+        JobQueueManager.enqueue(db, "publish_twitch", {"clip_id": ct_id}, idempotency_key=f"tw_to_{ct_id}", priority=0)
+    run_once("to-worker")
+    assert tw_calls["n"] == 1
+    with session_scope() as db:
+        pj = db.query(PublishJob).filter_by(clip_id=ct_id, platform="twitch").first()
+        assert pj is not None and pj.status == "manual_review"
+        bg = db.query(BackgroundJob).filter_by(idempotency_key=f"tw_to_{ct_id}").first()
+        assert bg.status == "completed"  # No automatic retry
+
+    # 2. Two concurrent first attempts on YouTube -> publish called only once
+    yt_calls = {"n": 0}
+    async def _yt_slow(*a, **kw):
+        yt_calls["n"] += 1
+        await asyncio.sleep(0.2)
+        return {
+            "simulated": False, "status": "published", "external_video_id": "yt_conc_1",
+            "external_url": "https://youtube.com/watch?v=yt_conc_1", "pinned_comment_posted": True, "quota_cost": 1650,
+        }
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _yt_slow)
+
+    def _run_pub():
+        with session_scope() as db:
+            return handle_publish_youtube(db, {"clip_id": cc_id})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_run_pub)
+        f2 = pool.submit(_run_pub)
+        r1, r2 = f1.result(), f2.result()
+
+    assert yt_calls["n"] == 1
+    statuses = {r1.get("status") or ("deduplicated" if r1.get("deduplicated") else ""), r2.get("status") or ("deduplicated" if r2.get("deduplicated") else "")}
+    assert "published" in statuses and "deduplicated" in statuses

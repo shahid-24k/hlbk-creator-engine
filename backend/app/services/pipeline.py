@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -260,8 +263,43 @@ _RETRYABLE_PUBLISH_STATUSES = {
 }
 
 
+_PUBLISH_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+_PUBLISH_LOCKS_GUARD = threading.Lock()
+
+
+def _get_publish_lock(clip_id: int, platform: str) -> threading.Lock:
+    key = (clip_id, platform)
+    with _PUBLISH_LOCKS_GUARD:
+        lock = _PUBLISH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PUBLISH_LOCKS[key] = lock
+        return lock
+
+
+def _is_definite_non_creation_error(exc: Exception) -> bool:
+    """Return True only when we know nothing was created remotely (pre-send error or clear 4xx)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return 400 <= exc.response.status_code < 500
+    if isinstance(exc, (FileNotFoundError, ValueError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in ("lost lease", "not configured", "quota exceeded")
+        )
+    return False
+
+
 def _begin_publish_attempt(db: Session, clip: GeneratedClip, platform: str) -> tuple[PublishJob | None, dict[str, Any] | None]:
-    """Atomically check existing PublishJob state and commit 'uploading' BEFORE external API call."""
+    """Atomically lock the parent clip row, check PublishJob rows, and commit 'uploading' BEFORE API call."""
+    # Lock the parent GeneratedClip row on PostgreSQL so first-time concurrent attempts serialize
+    clip_stmt = select(GeneratedClip).where(GeneratedClip.id == clip.id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        clip_stmt = clip_stmt.with_for_update()
+    db.scalar(clip_stmt)
+
     stmt = select(PublishJob).where(
         PublishJob.clip_id == clip.id,
         PublishJob.platform == platform,
@@ -305,6 +343,12 @@ def _begin_publish_attempt(db: Session, clip: GeneratedClip, platform: str) -> t
 
 def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     clip_id = int(payload["clip_id"])
+    with _get_publish_lock(clip_id, "youtube"):
+        return _handle_publish_youtube_locked(db, payload)
+
+
+def _handle_publish_youtube_locked(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    clip_id = int(payload["clip_id"])
     clip = db.get(GeneratedClip, clip_id)
     if not clip:
         raise ValueError(f"GeneratedClip #{clip_id} not found")
@@ -338,11 +382,19 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
             )
         )
     except Exception as exc:
-        pub_job.status = "failed"
-        pub_job.error_message = str(exc)[:500]
-        clip.publish_status = "failed"
+        if _is_definite_non_creation_error(exc):
+            pub_job.status = "failed"
+            pub_job.error_message = str(exc)[:500]
+            clip.publish_status = "failed"
+            db.commit()
+            raise
+        pub_job.status = "manual_review"
+        pub_job.error_message = f"Uncertain YouTube outcome ({type(exc).__name__}): verify on YouTube before retrying"
+        clip.publish_status = "manual_review"
         db.commit()
-        raise
+        log_event(db, "WARNING", "youtube_publisher", f"Clip #{clip.id} marked manual_review: {type(exc).__name__}")
+        db.commit()
+        return {"manual_review": True, "publish_job_id": pub_job.id, "status": "manual_review"}
 
     pub_job.status = res["status"]
     pub_job.external_video_id = res.get("external_video_id")
@@ -367,6 +419,12 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
 
 def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     """Create a real Twitch Clip from the corresponding Twitch VOD via POST /helix/videos/clips."""
+    clip_id = int(payload["clip_id"])
+    with _get_publish_lock(clip_id, "twitch"):
+        return _handle_publish_twitch_locked(db, payload)
+
+
+def _handle_publish_twitch_locked(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     from app.services.integrations.twitch_client import TwitchClient
 
     settings = get_settings()
@@ -423,10 +481,18 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
             )
         )
     except Exception as exc:
-        pub_job.status = "failed"
-        pub_job.error_message = str(exc)[:500]
+        if _is_definite_non_creation_error(exc):
+            pub_job.status = "failed"
+            pub_job.error_message = str(exc)[:500]
+            db.commit()
+            raise
+        pub_job.status = "manual_review"
+        pub_job.error_message = f"Uncertain Twitch outcome ({type(exc).__name__}): verify on Twitch before retrying"
+        clip.publish_status = "manual_review"
         db.commit()
-        raise
+        log_event(db, "WARNING", "twitch_publisher", f"Clip #{clip.id} marked manual_review: {type(exc).__name__}")
+        db.commit()
+        return {"manual_review": True, "publish_job_id": pub_job.id, "status": "manual_review"}
 
     pub_job.status = res.get("status", "failed")
     pub_job.external_video_id = res.get("clip_id")
