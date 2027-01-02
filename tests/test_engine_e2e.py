@@ -776,3 +776,150 @@ def test_audio_analyzer_stall_timeout(monkeypatch, tmp_path: Path):
     dummy.write_bytes(b"0")
     with pytest.raises(TimeoutError, match="stalled"):
         audio_analyzer.analyze_audio_peaks(str(dummy), 5.0, stall_timeout_sec=0.2)
+
+
+def test_lease_renewal_and_lost_lease_prevents_completion_and_publish(monkeypatch):
+    """Verify lease renewal works for owner and lost lease blocks complete(), fail(), and publishing."""
+    from app.models import GeneratedClip, StreamSession
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.services.pipeline import handle_publish_youtube
+
+    init_db()
+    with session_scope() as db:
+        job = JobQueueManager.enqueue(db, "cleanup_storage", {}, idempotency_key="lease_test_1", priority=0)
+        claimed = JobQueueManager.claim_next(db, worker_id="worker-A", lease_seconds=5)
+        assert claimed is not None and claimed.id == job.id
+        assert JobQueueManager.renew_lease(db, job.id, "worker-A", lease_seconds=60) is True
+        assert JobQueueManager.owns_lease(db, job.id, "worker-A") is True
+
+        # Expire lease & let worker-B steal it
+        claimed.lease_until = datetime.now(timezone.utc) - timedelta(seconds=10)
+        db.flush()
+        stolen = JobQueueManager.claim_next(db, worker_id="worker-B", lease_seconds=60)
+        assert stolen is not None and stolen.id == job.id and stolen.worker_id == "worker-B"
+
+        # worker-A must NOT be able to renew, complete, or fail worker-B's job
+        assert JobQueueManager.renew_lease(db, job.id, "worker-A") is False
+        assert JobQueueManager.complete(db, job.id, {"ok": True}, worker_id="worker-A") is False
+        assert JobQueueManager.fail(db, job.id, "err", worker_id="worker-A") == "lost_lease"
+
+        # worker-A must NOT publish if it lost its lease
+        st = StreamSession(title="S", game_title="G", source_type="local", source_path="x.mp4")
+        db.add(st)
+        db.flush()
+        clip = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path="x.mp4", content_hash="lease_pub_hash_1", title="T",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        db.add(clip)
+        db.flush()
+
+        called = {"yt": False}
+        async def _never_upload(*a, **kw):
+            called["yt"] = True
+            return {"status": "published"}
+        monkeypatch.setattr(YouTubeClient, "upload_video", _never_upload)
+
+        with pytest.raises(RuntimeError, match="lost lease"):
+            handle_publish_youtube(db, {"clip_id": clip.id, "_job_id": job.id, "_worker_id": "worker-A"})
+        assert called["yt"] is False
+
+
+def test_safe_mode_skipped_clip_publishes_on_reapproval_without_duplicates(monkeypatch, tmp_path: Path):
+    """Verify clips skipped in DEV_SAFE_MODE publish when re-approved, with zero duplicate uploads."""
+    from app.config import get_settings
+    from app.models import GeneratedClip, PublishJob, StreamSession
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_client import YouTubeClient
+
+    init_db()
+    s = get_settings()
+    client = TestClient(app)
+    clip_file = tmp_path / "clip.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+
+    with session_scope() as db:
+        st = StreamSession(
+            external_id="twitch_vod_5555", title="S", game_title="G",
+            source_type="twitch_vod", source_path=str(clip_file),
+        )
+        db.add(st)
+        db.flush()
+        clip = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=20.0,
+            file_path=str(clip_file), content_hash="safe_reapprove_hash_1", title="T",
+            description="D", pinned_comment="P", approval_status="pending",
+        )
+        db.add(clip)
+        db.flush()
+        cid = clip.id
+
+    # 1. Approve in DEV_SAFE_MODE=true -> skipped_safe_mode
+    monkeypatch.setattr(s, "dev_safe_mode", True)
+    r1 = client.post(f"/api/clips/{cid}/approve?auto_publish=true")
+    assert r1.status_code == 200
+    while run_once("reapprove-w1"):
+        pass
+
+    with session_scope() as db:
+        yt_p = db.query(PublishJob).filter_by(clip_id=cid, platform="youtube").first()
+        assert yt_p is not None and yt_p.status == "skipped_safe_mode"
+
+    # 2. Disable safe mode & re-approve -> publishes once to YouTube & Twitch
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+    upload_calls = {"yt": 0, "tw": 0}
+
+    async def _ok_yt(*a, **kw):
+        upload_calls["yt"] += 1
+        return {"simulated": False, "status": "published", "external_video_id": "yt123", "external_url": "https://youtube.com/watch?v=yt123", "pinned_comment_posted": True, "quota_cost": 1650}
+
+    async def _ok_tw(*a, **kw):
+        upload_calls["tw"] += 1
+        return {"created": True, "status": "published", "clip_id": "tw123", "url": "https://clips.twitch.tv/tw123"}
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _ok_yt)
+    monkeypatch.setattr(TwitchClient, "create_clip_from_vod", _ok_tw)
+
+    r2 = client.post(f"/api/clips/{cid}/approve?auto_publish=true")
+    assert r2.status_code == 200
+    assert r2.json()["publish_job_id"] is not None
+    while run_once("reapprove-w2"):
+        pass
+    assert upload_calls == {"yt": 1, "tw": 1}
+
+    # 3. Re-approving again must NOT queue duplicate uploads
+    r3 = client.post(f"/api/clips/{cid}/approve?auto_publish=true")
+    assert r3.status_code == 200
+    assert r3.json()["publish_job_id"] is None
+    assert r3.json()["twitch_publish_job_id"] is None
+
+
+def test_concurrent_claimers_and_postgres_skip_locked_sql():
+    """Verify two concurrent claimers never double-claim and Postgres SQL compiles FOR UPDATE SKIP LOCKED."""
+    import concurrent.futures
+    from sqlalchemy import select
+    from sqlalchemy.dialects import postgresql
+
+    init_db()
+    with session_scope() as db:
+        job = JobQueueManager.enqueue(db, "cleanup_storage", {}, idempotency_key="concurrent_claim_1")
+        target_id = job.id
+
+    def _claim(wid: str):
+        try:
+            with session_scope() as db:
+                j = JobQueueManager.claim_next(db, worker_id=wid, lease_seconds=60)
+                return j.id if j and j.id == target_id else None
+        except Exception:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_claim, "conc-w1")
+        f2 = pool.submit(_claim, "conc-w2")
+        winners = [x for x in (f1.result(), f2.result()) if x == target_id]
+    assert len(winners) == 1
+
+    # Verify Postgres FOR UPDATE SKIP LOCKED compiles cleanly
+    pg_sql = str(select(BackgroundJob).limit(1).with_for_update(skip_locked=True).compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE SKIP LOCKED" in pg_sql

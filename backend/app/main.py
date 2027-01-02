@@ -545,23 +545,42 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
     job_id = None
     twitch_job_id = None
     if auto_publish:
-        clip.publish_status = "queued"
-        job = JobQueueManager.enqueue(
-            db,
-            job_type="publish_youtube",
-            payload={"clip_id": clip.id},
-            idempotency_key=f"publish_yt_clip_{clip.id}",
-            priority=4,
+        yt_published = db.scalar(
+            select(PublishJob).where(
+                PublishJob.clip_id == clip.id,
+                PublishJob.platform == "youtube",
+                PublishJob.status == "published",
+            )
         )
-        job_id = job.id
-        tw_job = JobQueueManager.enqueue(
-            db,
-            job_type="publish_twitch",
-            payload={"clip_id": clip.id},
-            idempotency_key=f"publish_tw_clip_{clip.id}",
-            priority=5,
+        tw_published = db.scalar(
+            select(PublishJob).where(
+                PublishJob.clip_id == clip.id,
+                PublishJob.platform == "twitch",
+                PublishJob.status == "published",
+            )
         )
-        twitch_job_id = tw_job.id
+        if not yt_published or not tw_published:
+            clip.publish_status = "queued"
+        if not yt_published:
+            job = JobQueueManager.enqueue(
+                db,
+                job_type="publish_youtube",
+                payload={"clip_id": clip.id},
+                idempotency_key=f"publish_yt_clip_{clip.id}",
+                priority=4,
+                allow_requeue_completed=True,
+            )
+            job_id = job.id
+        if not tw_published:
+            tw_job = JobQueueManager.enqueue(
+                db,
+                job_type="publish_twitch",
+                payload={"clip_id": clip.id},
+                idempotency_key=f"publish_tw_clip_{clip.id}",
+                priority=5,
+                allow_requeue_completed=True,
+            )
+            twitch_job_id = tw_job.id
     db.commit()
     return {
         "clip_id": clip.id,

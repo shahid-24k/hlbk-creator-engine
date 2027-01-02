@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -65,7 +65,7 @@ class JobQueueManager:
 
     @staticmethod
     def claim_next(db: Session, worker_id: str, lease_seconds: int | None = None) -> Optional[BackgroundJob]:
-        """Claim the highest-priority due job or recover an expired-lease job."""
+        """Claim the highest-priority due job atomically (SKIP LOCKED on Postgres, conditional UPDATE everywhere)."""
         settings = get_settings()
         lease_sec = lease_seconds or settings.job_lease_seconds
         now = utcnow()
@@ -81,18 +81,39 @@ class JobQueueManager:
             .order_by(BackgroundJob.priority.asc(), BackgroundJob.created_at.asc())
             .limit(1)
         )
-        job = db.scalar(stmt)
-        if not job:
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
+
+        candidate = db.scalar(stmt)
+        if not candidate:
             return None
 
-        was_stale = job.status == "running"
-        job.status = "running"
-        job.worker_id = worker_id
-        job.attempts += 1
-        job.lease_until = now + timedelta(seconds=lease_sec)
-        db.flush()
+        was_stale = candidate.status == "running"
+        prev_status = candidate.status
+        prev_attempts = candidate.attempts
 
-        if was_stale:
+        upd = (
+            update(BackgroundJob)
+            .where(
+                BackgroundJob.id == candidate.id,
+                BackgroundJob.status == prev_status,
+                BackgroundJob.attempts == prev_attempts,
+            )
+            .values(
+                status="running",
+                worker_id=worker_id,
+                attempts=prev_attempts + 1,
+                lease_until=now + timedelta(seconds=lease_sec),
+                updated_at=now,
+            )
+        )
+        res = db.execute(upd)
+        if res.rowcount != 1:
+            return None
+        db.expire(candidate)
+        job = db.get(BackgroundJob, candidate.id)
+
+        if was_stale and job is not None:
             log_event(
                 db,
                 "WARNING",
@@ -103,20 +124,63 @@ class JobQueueManager:
         return job
 
     @staticmethod
-    def complete(db: Session, job_id: int, result: dict[str, Any] | None = None) -> None:
-        job = db.get(BackgroundJob, job_id)
-        if not job:
-            return
-        job.status = "completed"
-        job.lease_until = None
-        job.result_json = json.dumps(result or {}, default=str)
+    def renew_lease(db: Session, job_id: int, worker_id: str, lease_seconds: int | None = None) -> bool:
+        """Extend lease_until only if this worker still owns the running job."""
+        settings = get_settings()
+        lease_sec = lease_seconds or settings.job_lease_seconds
+        now = utcnow()
+        res = db.execute(
+            update(BackgroundJob)
+            .where(
+                BackgroundJob.id == job_id,
+                BackgroundJob.status == "running",
+                BackgroundJob.worker_id == worker_id,
+            )
+            .values(lease_until=now + timedelta(seconds=lease_sec), updated_at=now)
+        )
         db.flush()
+        return res.rowcount == 1
 
     @staticmethod
-    def fail(db: Session, job_id: int, error_message: str) -> str:
+    def owns_lease(db: Session, job_id: int, worker_id: str) -> bool:
+        """Return True only if this worker still holds a valid active lease on job_id."""
+        job = db.get(BackgroundJob, job_id)
+        if not job or job.status != "running" or job.worker_id != worker_id:
+            return False
+        if job.lease_until is None:
+            return True
+        lease_dt = job.lease_until
+        if lease_dt.tzinfo is None:
+            lease_dt = lease_dt.replace(tzinfo=timezone.utc)
+        return lease_dt >= utcnow()
+
+    @staticmethod
+    def complete(db: Session, job_id: int, result: dict[str, Any] | None = None, worker_id: str | None = None) -> bool:
+        """Mark job completed only if caller still owns the lease (when worker_id is provided)."""
+        now = utcnow()
+        conds = [BackgroundJob.id == job_id, BackgroundJob.status == "running"]
+        if worker_id is not None:
+            conds.append(BackgroundJob.worker_id == worker_id)
+        res = db.execute(
+            update(BackgroundJob)
+            .where(*conds)
+            .values(
+                status="completed",
+                lease_until=None,
+                result_json=json.dumps(result or {}, default=str),
+                updated_at=now,
+            )
+        )
+        db.flush()
+        return res.rowcount == 1
+
+    @staticmethod
+    def fail(db: Session, job_id: int, error_message: str, worker_id: str | None = None) -> str:
         job = db.get(BackgroundJob, job_id)
         if not job:
             return "missing"
+        if worker_id is not None and (job.status != "running" or job.worker_id != worker_id):
+            return "lost_lease"
         job.last_error = error_message[:2000]
         job.lease_until = None
         if job.attempts >= job.max_attempts:

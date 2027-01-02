@@ -259,6 +259,12 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
     if clip.approval_status != "approved":
         return {"skipped": True, "reason": f"Clip approval_status is {clip.approval_status}"}
 
+    job_id = payload.get("_job_id")
+    worker_id = payload.get("_worker_id")
+    if job_id is not None and worker_id is not None:
+        if not JobQueueManager.owns_lease(db, int(job_id), str(worker_id)):
+            raise RuntimeError(f"Worker {worker_id} lost lease before YouTube publish for clip #{clip_id}")
+
     # Duplicate publish prevention
     existing_pub = db.scalar(
         select(PublishJob).where(
@@ -323,6 +329,12 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         raise ValueError(f"GeneratedClip #{clip_id} not found")
     if clip.approval_status != "approved":
         return {"skipped": True, "reason": f"Clip approval_status is {clip.approval_status}"}
+
+    job_id = payload.get("_job_id")
+    worker_id = payload.get("_worker_id")
+    if job_id is not None and worker_id is not None:
+        if not JobQueueManager.owns_lease(db, int(job_id), str(worker_id)):
+            raise RuntimeError(f"Worker {worker_id} lost lease before Twitch clip publish for clip #{clip_id}")
 
     existing_pub = db.scalar(
         select(PublishJob).where(
@@ -460,9 +472,19 @@ JOB_HANDLERS = {
 }
 
 
-def execute_job(db: Session, job_type: str, payload_json: str) -> dict[str, Any]:
+def execute_job(
+    db: Session,
+    job_type: str,
+    payload_json: str,
+    job_id: int | None = None,
+    worker_id: str | None = None,
+) -> dict[str, Any]:
     handler = JOB_HANDLERS.get(job_type)
     if not handler:
         raise ValueError(f"Unknown job_type: {job_type}")
     payload = json.loads(payload_json or "{}")
+    if job_id is not None:
+        payload["_job_id"] = job_id
+    if worker_id is not None:
+        payload["_worker_id"] = worker_id
     return handler(db, payload)
