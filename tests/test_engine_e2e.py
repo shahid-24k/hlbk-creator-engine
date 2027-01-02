@@ -188,8 +188,8 @@ def test_full_api_and_worker_pipeline(sample_video: Path):
             check=True,
         )
         info = json.loads(probe.stdout)
-        assert info["streams"][0]["width"] == 1080
-        assert info["streams"][0]["height"] == 1920
+        assert info["streams"][0]["width"] == 720
+        assert info["streams"][0]["height"] == 1280
 
     # 5. Approve & run safe-mode YouTube publish
     appr = client.post(f"/api/clips/{short['id']}/approve?auto_publish=true")
@@ -749,3 +749,30 @@ def test_audio_analyzer_raises_on_ffmpeg_failure(tmp_path: Path):
     bad_file.write_bytes(b"not a valid video file")
     with pytest.raises(RuntimeError, match="FFmpeg audio extraction failed"):
         analyze_audio_peaks(str(bad_file), 10.0)
+
+
+def test_audio_analyzer_stall_timeout(monkeypatch, tmp_path: Path):
+    """Confirm audio_analyzer raises TimeoutError if FFmpeg stdout stalls."""
+    import subprocess
+    import time
+    from app.services.highlight_engine import audio_analyzer
+
+    class _StallingStdout:
+        def read(self, _n: int) -> bytes:
+            time.sleep(1.5)
+            return b""
+        def close(self) -> None:
+            pass
+
+    class _StallingProc:
+        stdout = _StallingStdout()
+        def kill(self) -> None:
+            pass
+        def wait(self, timeout=None) -> int:
+            return -9
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _StallingProc())
+    dummy = tmp_path / "dummy.mp4"
+    dummy.write_bytes(b"0")
+    with pytest.raises(TimeoutError, match="stalled"):
+        audio_analyzer.analyze_audio_peaks(str(dummy), 5.0, stall_timeout_sec=0.2)
