@@ -198,10 +198,10 @@ class YouTubeLiveManager:
         title: str,
         description: str,
     ) -> dict[str, Any]:
-        """Find the active YouTube broadcast (e.g. created by Restream) and update ONLY title & description.
+        """Find all YouTube broadcasts with lifeCycleStatus == 'live' and update ONLY title & description.
 
-        Preserves existing privacy, category, and other broadcast settings; never creates a second broadcast.
-        Raises RuntimeError if no active broadcast exists yet so the job queue retries.
+        Never updates 'ready', 'created', or 'testing' broadcasts, preserves existing privacy/category/settings,
+        and never creates a second broadcast. Raises RuntimeError if none is live yet so the job queue retries.
         """
         if not self.yt.has_refresh_token(db):
             raise RuntimeError("YouTube OAuth refresh token not configured")
@@ -217,37 +217,33 @@ class YouTubeLiveManager:
             resp.raise_for_status()
             items = resp.json().get("items", [])
 
-            active_broadcast = None
-            priority_order = {"live": 0, "testing": 1, "ready": 2, "created": 3}
-            best_rank = 99
-            for b in items:
-                life_cycle = b.get("status", {}).get("lifeCycleStatus", "")
-                if life_cycle not in priority_order:
-                    continue
-                rank = priority_order[life_cycle]
-                if rank < best_rank:
-                    best_rank = rank
-                    active_broadcast = b
+            live_broadcasts = [
+                b for b in items if (b.get("status") or {}).get("lifeCycleStatus") == "live"
+            ]
+            if not live_broadcasts:
+                raise RuntimeError("No live YouTube broadcast found yet; will retry")
 
-            if not active_broadcast:
-                raise RuntimeError("Active YouTube broadcast not found yet; will retry")
+            updated_ids: list[str] = []
+            for b in live_broadcasts:
+                bid = b["id"]
+                snippet = dict(b.get("snippet") or {})
+                snippet["title"] = title[:100]
+                snippet["description"] = description[:5000]
 
-            bid = active_broadcast["id"]
-            snippet = dict(active_broadcast.get("snippet") or {})
-            snippet["title"] = title[:100]
-            snippet["description"] = description[:5000]
+                put_resp = await client.put(
+                    f"{self.API_BASE}/liveBroadcasts",
+                    params={"part": "id,snippet"},
+                    headers=headers,
+                    json={"id": bid, "snippet": snippet},
+                )
+                put_resp.raise_for_status()
+                updated_ids.append(bid)
 
-            put_resp = await client.put(
-                f"{self.API_BASE}/liveBroadcasts",
-                params={"part": "id,snippet"},
-                headers=headers,
-                json={"id": bid, "snippet": snippet},
-            )
-            put_resp.raise_for_status()
             return {
                 "updated": True,
-                "broadcast_id": bid,
-                "watch_url": f"https://youtube.com/watch?v={bid}",
-                "title": snippet["title"],
-                "privacy_status": (active_broadcast.get("status") or {}).get("privacyStatus"),
+                "broadcast_id": updated_ids[0],
+                "broadcast_ids": updated_ids,
+                "updated_count": len(updated_ids),
+                "watch_url": f"https://youtube.com/watch?v={updated_ids[0]}",
+                "title": title[:100],
             }

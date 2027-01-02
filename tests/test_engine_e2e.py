@@ -1388,6 +1388,9 @@ def test_auto_title_live_stream_online_webhook_retry_and_settings(monkeypatch):
     with session_scope() as db:
         bg = db.get(BackgroundJob, job_id)
         assert bg is not None and bg.job_type == "auto_title_live"
+        assert bg.max_attempts == 8
+        total_retry_window_sec = sum(min(600, (2 ** a) * 10) for a in range(1, bg.max_attempts))
+        assert total_retry_window_sec >= 600  # At least 10 minutes of retry backoff
 
     # Mock Twitch Helix game_name + YouTube token refresh
     async def _fake_status(self):
@@ -1400,7 +1403,7 @@ def test_auto_title_live_stream_online_webhook_retry_and_settings(monkeypatch):
     monkeypatch.setattr(YouTubeClient, "_refresh_access_token", _fake_yt_token)
     monkeypatch.setattr(YouTubeClient, "has_refresh_token", lambda self, db=None: True)
 
-    yt_state = {"broadcasts": [], "put_calls": [], "post_calls": 0, "tw_patch_calls": 0}
+    yt_state = {"broadcasts": [], "put_calls": [], "post_calls": 0, "tw_patch_calls": 0, "tw_status": 403}
 
     class _FakeResp:
         def __init__(self, status_code: int, data: dict):
@@ -1424,45 +1427,56 @@ def test_auto_title_live_stream_online_webhook_retry_and_settings(monkeypatch):
             return _FakeResp(200, {"items": yt_state["broadcasts"]})
         async def put(self, url, **kw):
             yt_state["put_calls"].append({"url": url, "params": kw.get("params"), "json": kw.get("json")})
-            return _FakeResp(200, {"id": "restream_bc_1"})
+            return _FakeResp(200, {"id": kw.get("json", {}).get("id", "restream_bc_1")})
         async def post(self, url, **kw):
             yt_state["post_calls"] += 1
             return _FakeResp(200, {})
         async def patch(self, url, **kw):
             yt_state["tw_patch_calls"] += 1
-            return _FakeResp(403, {"error": "Forbidden", "message": "Missing scope"})
+            return _FakeResp(yt_state["tw_status"], {"error": "err"})
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
 
-    # 2. First attempt: Restream hasn't created the YT broadcast yet -> raises for retry, 0 POSTs
+    # 2. First attempt: only 'ready' and 'created' broadcasts exist -> ignored, raises for retry, 0 PUTs / 0 POSTs
     import pytest
+    yt_state["broadcasts"] = [
+        {"id": "ready_bc", "snippet": {"title": "Ready"}, "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"}},
+        {"id": "created_bc", "snippet": {"title": "Created"}, "status": {"lifeCycleStatus": "created", "privacyStatus": "public"}},
+    ]
     with session_scope() as db:
-        with pytest.raises(RuntimeError, match="Active YouTube broadcast not found"):
+        with pytest.raises(RuntimeError, match="No live YouTube broadcast found"):
             handle_auto_title_live(db, {})
     assert yt_state["post_calls"] == 0
     assert len(yt_state["put_calls"]) == 0
 
-    # 3. Second attempt: Restream broadcast is live -> updates title & description, preserves snippet fields, no POST
-    yt_state["broadcasts"] = [{
-        "id": "restream_bc_1",
-        "snippet": {
-            "title": "Restream Default Title",
-            "description": "Old",
-            "scheduledStartTime": "2027-01-02T14:00:00Z",
-            "defaultLanguage": "en",
+    # 3. Multiple 'live' broadcasts (horizontal + vertical) + one 'ready' -> updates ONLY the two 'live' ones
+    yt_state["broadcasts"] = [
+        {
+            "id": "restream_horiz_live",
+            "snippet": {
+                "title": "Restream Horiz",
+                "description": "Old",
+                "scheduledStartTime": "2027-01-02T14:00:00Z",
+                "defaultLanguage": "en",
+            },
+            "status": {"lifeCycleStatus": "live", "privacyStatus": "public"},
         },
-        "status": {"lifeCycleStatus": "live", "privacyStatus": "public"},
-    }]
+        {
+            "id": "restream_vert_live",
+            "snippet": {"title": "Restream Vert", "description": "OldV"},
+            "status": {"lifeCycleStatus": "live", "privacyStatus": "public"},
+        },
+        {"id": "ready_bc", "snippet": {"title": "Ready"}, "status": {"lifeCycleStatus": "ready", "privacyStatus": "public"}},
+    ]
     with session_scope() as db:
         res = handle_auto_title_live(db, {})
 
     assert res["game_name"] == "Elden Ring"
     assert res["title"] == "Elden Ring Live Gameplay | hlbk_24k"
     assert yt_state["post_calls"] == 0  # Never creates a second broadcast
-    assert len(yt_state["put_calls"]) == 1
+    assert [p["json"]["id"] for p in yt_state["put_calls"]] == ["restream_horiz_live", "restream_vert_live"]
     put = yt_state["put_calls"][0]
     assert put["params"] == {"part": "id,snippet"}
-    assert put["json"]["id"] == "restream_bc_1"
     assert put["json"]["snippet"]["title"] == "Elden Ring Live Gameplay | hlbk_24k"
     assert "Elden Ring" in put["json"]["snippet"]["description"]
     assert "https://twitch.tv/hlbk_24k" in put["json"]["snippet"]["description"]
@@ -1472,6 +1486,21 @@ def test_auto_title_live_stream_online_webhook_retry_and_settings(monkeypatch):
     assert "status" not in put["json"]  # Privacy and category untouched
     assert res["twitch"]["status"] == "scope_required"
     assert res["twitch"]["required_scope"] == "channel:manage:broadcast"
+
+    # 3b. Twitch 500 error must NOT undo or cause a retry/repeat of the YouTube update
+    yt_state["put_calls"].clear()
+    yt_state["tw_status"] = 500
+    from app.queue.manager import JobQueueManager
+    from app.worker import run_once
+    with session_scope() as db:
+        JobQueueManager.enqueue(
+            db, "auto_title_live", {"source": "test_tw_err"}, idempotency_key=f"tw_err_{uuid.uuid4().hex[:8]}", priority=0, max_attempts=8
+        )
+    run_once("auto-title-tw-err-worker")
+    assert len(yt_state["put_calls"]) == 2  # Called once per live broadcast, not repeated
+    with session_scope() as db:
+        latest_bg = db.query(BackgroundJob).filter_by(job_type="auto_title_live").order_by(BackgroundJob.id.desc()).first()
+        assert latest_bg.status == "completed"
 
     # 4. Settings update (editable templates + toggle off)
     headers = {"Authorization": "Bearer test-secret-token"}

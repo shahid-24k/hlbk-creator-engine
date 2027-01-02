@@ -611,13 +611,21 @@ def handle_auto_title_live(db: Session, payload: dict[str, Any]) -> dict[str, An
 
     yt_live = YouTubeLiveManager()
     yt_res = asyncio.run(yt_live.update_active_broadcast_metadata(db, title=title, description=description))
-    tw_res = asyncio.run(twitch.update_channel_title(title=title, db=db))
+    try:
+        tw_res = asyncio.run(twitch.update_channel_title(title=title, db=db))
+    except Exception as exc:
+        tw_res = {
+            "updated": False,
+            "status": "error",
+            "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+        }
+        log_event(db, "WARNING", "live_auto_title", f"Twitch title update failed (YouTube preserved): {type(exc).__name__}")
 
     log_event(
         db,
         "INFO",
         "live_auto_title",
-        f"Auto-titled live broadcast for '{game_name}': YT={yt_res.get('broadcast_id')}, Twitch={tw_res.get('status')}",
+        f"Auto-titled live broadcast for '{game_name}': YT={yt_res.get('broadcast_ids')}, Twitch={tw_res.get('status')}",
         {"game_name": game_name, "youtube": yt_res, "twitch": tw_res},
     )
     db.commit()

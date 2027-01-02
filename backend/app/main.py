@@ -431,6 +431,7 @@ async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db
                 },
                 idempotency_key=f"eventsub_online_{msg_id or 'latest'}",
                 priority=1,
+                max_attempts=8,
                 delay_seconds=5,
             )
             log_event(db, "INFO", "twitch_eventsub", f"Stream online received; queued auto-title job #{job.id}")
