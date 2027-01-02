@@ -289,7 +289,8 @@ class TwitchClient:
             clip_id = clip.get("id") if clip else None
             return {
                 "created": bool(clip_id),
-                "status": "published" if clip_id else "failed",
+                "status": "published" if clip_id else "manual_review",
+                "reason": None if clip_id else "Twitch 2xx response missing clip_id; verify on Twitch before retrying",
                 "clip": clip,
                 "clip_id": clip_id,
                 "edit_url": clip.get("edit_url") if clip else None,

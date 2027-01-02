@@ -1111,3 +1111,109 @@ def test_publish_timeout_manual_review_and_concurrent_first_attempts(monkeypatch
     assert yt_calls["n"] == 1
     statuses = {r1.get("status") or ("deduplicated" if r1.get("deduplicated") else ""), r2.get("status") or ("deduplicated" if r2.get("deduplicated") else "")}
     assert "published" in statuses and "deduplicated" in statuses
+
+
+def test_publish_json_decode_error_and_twitch_empty_2xx_manual_review(monkeypatch, tmp_path):
+    """JSONDecodeError (ValueError subclass) and Twitch 2xx with no clip_id both become manual_review with 1 API call only."""
+    import json
+    import uuid
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.config import get_settings
+    from app.database import session_scope
+    from app.main import app
+    from app.models import EngineSetting, GeneratedClip, PublishJob, StreamSession
+    from app.queue.manager import JobQueueManager
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.worker import run_once
+
+    s = get_settings()
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+    monkeypatch.setattr(s, "api_auth_token", "test-secret-token")
+
+    clip_file = tmp_path / "p2_ambiguous.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+    uid = uuid.uuid4().hex[:8]
+
+    with session_scope() as db:
+        st = StreamSession(external_id=f"twitch_vod_amb_{uid}", title="S4", game_title="G", source_type="twitch_vod", source_path=str(clip_file))
+        db.add(st)
+        db.flush()
+        c_json = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash=f"json_c1_{uid}", title="CJ",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        c_tw_empty = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash=f"tw_empty_c2_{uid}", title="CE",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        db.add_all([c_json, c_tw_empty])
+        db.flush()
+        cj_id, ce_id = c_json.id, c_tw_empty.id
+
+    # 1. JSONDecodeError on YouTube -> manual_review, 1 API call only, no retry or re-approval upload
+    yt_calls = {"n": 0}
+    async def _yt_bad_json(*a, **kw):
+        yt_calls["n"] += 1
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _yt_bad_json)
+    with session_scope() as db:
+        JobQueueManager.enqueue(db, "publish_youtube", {"clip_id": cj_id}, idempotency_key=f"yt_json_{cj_id}", priority=0)
+    run_once("json-worker")
+    assert yt_calls["n"] == 1
+    with session_scope() as db:
+        pj = db.query(PublishJob).filter_by(clip_id=cj_id, platform="youtube").first()
+        assert pj is not None and pj.status == "manual_review"
+
+    client = TestClient(app)
+    resp = client.post(f"/api/clips/{cj_id}/approve", headers={"Authorization": "Bearer test-secret-token"})
+    assert resp.status_code == 200
+    run_once("json-reapprove-worker")
+    assert yt_calls["n"] == 1
+
+    # 2. Twitch 2xx response with no clip_id -> manual_review, 1 API call only, no retry or re-approval upload
+    tw_post_calls = {"n": 0}
+    async def _fake_status(self):
+        return {"user_id": "1623413145", "login": "hlbk_24k"}
+
+    monkeypatch.setattr(TwitchClient, "get_channel_status", _fake_status)
+    monkeypatch.setattr(s, "twitch_client_id", "cid")
+
+    class _FakeResp:
+        status_code = 202
+        def raise_for_status(self):
+            return None
+        def json(self):
+            return {"data": []}
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def post(self, url, **kw):
+            tw_post_calls["n"] += 1
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    with session_scope() as db:
+        db.merge(EngineSetting(key="twitch_user_access_token", value="tok"))
+        db.commit()
+        JobQueueManager.enqueue(db, "publish_twitch", {"clip_id": ce_id}, idempotency_key=f"tw_empty_{ce_id}", priority=0)
+
+    run_once("tw-empty-worker")
+    assert tw_post_calls["n"] == 1
+    with session_scope() as db:
+        pj = db.query(PublishJob).filter_by(clip_id=ce_id, platform="twitch").first()
+        assert pj is not None and pj.status == "manual_review"
+
+    resp2 = client.post(f"/api/clips/{ce_id}/approve", headers={"Authorization": "Bearer test-secret-token"})
+    assert resp2.status_code == 200
+    run_once("tw-empty-reapprove-worker")
+    assert tw_post_calls["n"] == 1

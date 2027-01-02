@@ -279,10 +279,15 @@ def _get_publish_lock(clip_id: int, platform: str) -> threading.Lock:
 
 def _is_definite_non_creation_error(exc: Exception) -> bool:
     """Return True only when we know nothing was created remotely (pre-send error or clear 4xx)."""
+    if isinstance(exc, json.JSONDecodeError):
+        return False
     if isinstance(exc, httpx.HTTPStatusError):
         return 400 <= exc.response.status_code < 500
-    if isinstance(exc, (FileNotFoundError, ValueError)):
+    if isinstance(exc, FileNotFoundError):
         return True
+    if isinstance(exc, ValueError):
+        msg = str(exc).lower()
+        return any(token in msg for token in ("is not configured", "not found"))
     if isinstance(exc, RuntimeError):
         msg = str(exc).lower()
         return any(
@@ -499,6 +504,8 @@ def _handle_publish_twitch_locked(db: Session, payload: dict[str, Any]) -> dict[
     pub_job.external_url = res.get("url")
     if not res.get("created"):
         pub_job.error_message = res.get("reason")
+    if pub_job.status == "manual_review":
+        clip.publish_status = "manual_review"
     db.commit()  # Committed immediately after API returns, independent of job completion
 
     log_event(
