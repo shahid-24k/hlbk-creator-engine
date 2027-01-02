@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — HLBK Creator Engine</title>
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        max-width: 760px;
+        margin: 40px auto;
+        padding: 0 20px;
+        line-height: 1.6;
+        color: #1f2937;
+        background: #ffffff;
+      }
+      h1, h2 {
+        color: #111827;
+      }
+      h1 {
+        border-bottom: 1px solid #e5e7eb;
+        padding-bottom: 12px;
+      }
+      h2 {
+        margin-top: 28px;
+        font-size: 1.15rem;
+      }
+      code {
+        background: #f3f4f6;
+        padding: 2px 5px;
+        border-radius: 4px;
+        font-size: 0.9em;
+      }
+      a {
+        color: #2563eb;
+      }
+      .meta {
+        color: #6b7280;
+        font-size: 0.9rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Privacy Policy — HLBK Creator Engine</h1>
+    <p class="meta">Last updated: January 2, 2027</p>
+
+    <p>
+      <strong>HLBK Creator Engine</strong> is a personal automation tool operated exclusively for the
+      owner's Twitch (<code>hlbk_24k</code>) and YouTube channels. It is not offered as a public
+      multi-user service.
+    </p>
+
+    <h2>1. Google &amp; YouTube Data Accessed</h2>
+    <p>
+      When authorized by the channel owner via Google OAuth 2.0, HLBK Creator Engine requests the
+      following YouTube Data API v3 scopes:
+    </p>
+    <ul>
+      <li>
+        <code>https://www.googleapis.com/auth/youtube.upload</code> — used solely to upload
+        generated Shorts and highlight compilations to the owner's YouTube channel.
+      </li>
+      <li>
+        <code>https://www.googleapis.com/auth/youtube.force-ssl</code> — used solely to post
+        channel-link pinned comments on uploaded videos.
+      </li>
+    </ul>
+    <p>
+      HLBK Creator Engine does not read Gmail, Google Drive, Contacts, or unrelated Google account
+      data.
+    </p>
+
+    <h2>2. Data Storage &amp; Third-Party Infrastructure</h2>
+    <p>
+      OAuth refresh tokens, stream/VOD metadata, generated clip metadata, and publishing job records
+      are stored in a private PostgreSQL database hosted on <strong>Supabase</strong>. The backend
+      API and background worker run on <strong>Render</strong>, and the dashboard is hosted on
+      <strong>Cloudflare Pages</strong>.
+    </p>
+
+    <h2>3. Data Sharing &amp; Advertising</h2>
+    <p>
+      Data accessed from Google or Twitch APIs is used only to operate the owner's content pipeline.
+      It is <strong>never</strong> sold, rented, or shared with third parties for advertising,
+      profiling, or marketing.
+    </p>
+
+    <h2>4. Revoking Access &amp; Requesting Deletion</h2>
+    <p>
+      You can revoke HLBK Creator Engine's access to your Google account at any time on the
+      <a href="https://myaccount.google.com/permissions" target="_blank" rel="noopener noreferrer"
+        >Google Account Permissions</a
+      >
+      page. To request deletion of stored OAuth tokens or database records, email
+      <a href="mailto:championsofficial54@gmail.com">championsofficial54@gmail.com</a>.
+    </p>
+
+    <h2>5. External Policies</h2>
+    <ul>
+      <li>
+        <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener noreferrer"
+          >YouTube Terms of Service</a
+        >
+      </li>
+      <li>
+        <a href="https://policies.google.com/privacy" target="_blank" rel="noopener noreferrer"
+          >Google Privacy Policy</a
+        >
+      </li>
+    </ul>
+
+    <h2>6. Contact</h2>
+    <p>
+      Questions or deletion requests:
+      <a href="mailto:championsofficial54@gmail.com">championsofficial54@gmail.com</a>
+    </p>
+  </body>
+</html>
