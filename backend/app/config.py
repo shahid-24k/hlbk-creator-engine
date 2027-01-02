@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     max_concurrent_workers: int = 2
     ffmpeg_threads: int = 2
     ffmpeg_preset: str = "veryfast"
+    short_width: int = 720
+    short_height: int = 1280
+    comp_width: int = 1280
+    comp_height: int = 720
+    render_fps: int = 30
     job_lease_seconds: int = 300
     job_max_attempts: int = 3
 

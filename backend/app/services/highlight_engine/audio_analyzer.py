@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import threading
 import numpy as np
 
 
-def analyze_audio_peaks(video_path: str, duration_sec: float) -> np.ndarray:
-    """Stream mono PCM in 1s chunks via FFmpeg pipe so RAM stays constant regardless of VOD length."""
+def analyze_audio_peaks(
+    video_path: str,
+    duration_sec: float,
+    stall_timeout_sec: float = 30.0,
+) -> np.ndarray:
+    """Stream mono PCM in 1s chunks via FFmpeg pipe with per-chunk stall timeout."""
     total_secs = max(1, int(np.ceil(duration_sec)))
     sample_rate = 16000
     chunk_bytes = sample_rate * 2  # 16-bit mono = 32,000 bytes/sec
@@ -28,10 +33,28 @@ def analyze_audio_peaks(video_path: str, duration_sec: float) -> np.ndarray:
     # Use a temporary file for stderr so FFmpeg can never block on a full OS stderr pipe
     with tempfile.TemporaryFile(mode="w+b") as stderr_file:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+        stalled = threading.Event()
+
+        def _on_stall() -> None:
+            stalled.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
         try:
             assert proc.stdout is not None
             while len(rms_list) < total_secs + 60:
-                raw = proc.stdout.read(chunk_bytes)
+                timer = threading.Timer(stall_timeout_sec, _on_stall)
+                timer.daemon = True
+                timer.start()
+                try:
+                    raw = proc.stdout.read(chunk_bytes)
+                finally:
+                    timer.cancel()
+
+                if stalled.is_set():
+                    raise TimeoutError(f"FFmpeg audio extraction stalled for >{stall_timeout_sec}s")
                 if not raw:
                     break
                 usable = len(raw) - (len(raw) % 2)

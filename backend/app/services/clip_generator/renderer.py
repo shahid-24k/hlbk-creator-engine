@@ -37,38 +37,64 @@ def create_short_overlay_png(
     out_png: Path,
     event_label: str,
     game_title: str,
-    width: int = 1080,
-    height: int = 1920,
+    width: int = 720,
+    height: int = 1280,
 ) -> Path:
     """Create a clean, restrained dark-glass branding overlay with mandatory Twitch CTA."""
     settings = get_settings()
+    sx = width / 1080.0
+    sy = height / 1920.0
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    font_brand = _load_font(34)
-    font_cta = _load_font(36)
-    font_label = _load_font(32)
-    font_sub = _load_font(24)
+    font_brand = _load_font(max(16, int(34 * sx)))
+    font_cta = _load_font(max(18, int(36 * sx)))
+    font_label = _load_font(max(16, int(32 * sx)))
+    font_sub = _load_font(max(12, int(24 * sx)))
 
-    # Top-left HLBK watermark badge
-    draw.rounded_rectangle([(44, 52), (240, 114)], radius=14, fill=(12, 14, 20, 185), outline=(145, 70, 255, 220), width=2)
-    draw.text((68, 66), settings.brand_watermark, font=font_brand, fill=(248, 250, 252, 245))
+    # Top-left HLBK_24K watermark badge
+    draw.rounded_rectangle(
+        [(int(44 * sx), int(52 * sy)), (int(280 * sx), int(114 * sy))],
+        radius=max(8, int(14 * sx)),
+        fill=(12, 14, 20, 185),
+        outline=(145, 70, 255, 220),
+        width=2,
+    )
+    draw.text((int(68 * sx), int(66 * sy)), settings.brand_watermark, font=font_brand, fill=(248, 250, 252, 245))
 
     # Top-right subtle game tag
     game_tag = (game_title or "GAMEPLAY").upper()[:22]
-    draw.rounded_rectangle([(width - 420, 52), (width - 44, 114)], radius=14, fill=(12, 14, 20, 170), outline=(255, 255, 255, 45), width=1)
-    draw.text((width - 398, 70), game_tag, font=font_sub, fill=(203, 213, 225, 235))
+    draw.rounded_rectangle(
+        [(width - int(420 * sx), int(52 * sy)), (width - int(44 * sx), int(114 * sy))],
+        radius=max(8, int(14 * sx)),
+        fill=(12, 14, 20, 170),
+        outline=(255, 255, 255, 45),
+        width=1,
+    )
+    draw.text((width - int(398 * sx), int(70 * sy)), game_tag, font=font_sub, fill=(203, 213, 225, 235))
 
     # Contextual event caption (clean, no childish templates)
     if event_label:
         label_txt = event_label.upper()[:34]
-        draw.rounded_rectangle([(70, height - 335), (width - 70, height - 255)], radius=16, fill=(12, 14, 20, 195), outline=(255, 255, 255, 55), width=1)
-        draw.text((100, height - 314), label_txt, font=font_label, fill=(255, 255, 255, 245))
+        draw.rounded_rectangle(
+            [(int(70 * sx), height - int(335 * sy)), (width - int(70 * sx), height - int(255 * sy))],
+            radius=max(8, int(16 * sx)),
+            fill=(12, 14, 20, 195),
+            outline=(255, 255, 255, 55),
+            width=1,
+        )
+        draw.text((int(100 * sx), height - int(314 * sy)), label_txt, font=font_label, fill=(255, 255, 255, 245))
 
     # Mandatory Twitch CTA pill: LIVE ON TWITCH: hlbk_24k
     cta_text = settings.mandatory_short_cta
-    draw.rounded_rectangle([(70, height - 230), (width - 70, height - 142)], radius=20, fill=(100, 65, 165, 230), outline=(192, 132, 252, 245), width=2)
-    draw.text((135, height - 207), cta_text, font=font_cta, fill=(255, 255, 255, 255))
+    draw.rounded_rectangle(
+        [(int(70 * sx), height - int(230 * sy)), (width - int(70 * sx), height - int(142 * sy))],
+        radius=max(10, int(20 * sx)),
+        fill=(100, 65, 165, 230),
+        outline=(192, 132, 252, 245),
+        width=2,
+    )
+    draw.text((int(135 * sx), height - int(207 * sy)), cta_text, font=font_cta, fill=(255, 255, 255, 255))
 
     out_png.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_png, "PNG")
@@ -84,8 +110,12 @@ def render_short_9_16(
     event_label: str,
     game_title: str,
 ) -> dict[str, Any]:
-    """Render a 1080x1920 vertical Short with smart crop and HLBK + Twitch branding."""
+    """Render a vertical Short (default 720x1280@30fps for 512MB cloud RAM) with HUD-safe layout."""
     settings = get_settings()
+    w, h, fps = settings.short_width, settings.short_height, settings.render_fps
+    bg_w, bg_h = max(72, w // 8), max(128, h // 8)
+    y_shift = max(12, int(30 * (h / 1920.0)))
+
     duration = max(1.0, end_sec - start_sec)
     out_file = Path(output_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -93,19 +123,17 @@ def render_short_9_16(
     thumb_file.parent.mkdir(parents=True, exist_ok=True)
 
     overlay_png = Path(settings.temp_dir) / f"overlay_{out_file.stem}.png"
-    create_short_overlay_png(overlay_png, event_label=event_label, game_title=game_title)
+    create_short_overlay_png(overlay_png, event_label=event_label, game_title=game_title, width=w, height=h)
 
     fade_out_st = max(0.3, duration - 0.3)
-    # HUD-safe 9:16 layout: preserves 100% of 16:9 gameplay width (1080x608) centered over
-    # a darkened blurred ambient canvas (1080x1920) so minimaps, health bars, and killfeeds
-    # on any edge are never cut off, with smooth fade-in/out and EBU R128 loudnorm audio.
-    # Downscale background before blurring to keep RAM/CPU low on 512MB cloud containers.
+    # HUD-safe 9:16 layout: preserves 100% of 16:9 gameplay width centered over a darkened
+    # blurred ambient canvas so minimaps, health bars, and killfeeds are never cut off.
     filter_complex = (
-        "[0:v]split=2[vbg][vfg];"
-        "[vbg]scale=135:240:force_original_aspect_ratio=increase,crop=135:240,boxblur=6:1,eq=brightness=-0.24,scale=1080:1920:flags=bilinear[bg];"
-        "[vfg]scale=1080:-2:flags=lanczos[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2-30[comp];"
-        "[1:v]format=rgba[ov];"
+        f"[0:v]fps={fps},split=2[vbg][vfg];"
+        f"[vbg]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase,crop={bg_w}:{bg_h},boxblur=4:1,eq=brightness=-0.24,scale={w}:{h}:flags=bilinear[bg];"
+        f"[vfg]scale={w}:-2:flags=lanczos[fg];"
+        f"[bg][fg]overlay=(W-w)/2:(H-h)/2-{y_shift}[comp];"
+        f"[1:v]format=rgba[ov];"
         f"[comp][ov]overlay=0:0:format=auto,fade=t=in:st=0:d=0.25,fade=t=out:st={fade_out_st:.2f}:d=0.25[vout]"
     )
 
@@ -125,6 +153,7 @@ def render_short_9_16(
         "-crf", "22",
         "-pix_fmt", "yuv420p",
         "-threads", str(settings.ffmpeg_threads),
+        "-x264-params", "rc-lookahead=10:ref=1",
         "-c:a", "aac",
         "-b:a", "128k",
         "-movflags", "+faststart",
@@ -176,6 +205,7 @@ def render_compilation_16_9(
     part_files: list[Path] = []
     concat_list = Path(settings.temp_dir) / f"concat_{out_file.stem}.txt"
 
+    cw, ch, fps = settings.comp_width, settings.comp_height, settings.render_fps
     for idx, (s, e) in enumerate(segments):
         dur = max(1.0, e - s)
         part = Path(settings.temp_dir) / f"{out_file.stem}_part_{idx}.mp4"
@@ -184,10 +214,13 @@ def render_compilation_16_9(
             "-ss", f"{s:.2f}",
             "-t", f"{dur:.2f}",
             "-i", source_path,
-            "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
+            "-vf", f"fps={fps},scale={cw}:{ch}:force_original_aspect_ratio=decrease,pad={cw}:{ch}:(ow-iw)/2:(oh-ih)/2",
             "-c:v", "libx264",
             "-preset", settings.ffmpeg_preset,
-            "-crf", "21",
+            "-crf", "22",
+            "-pix_fmt", "yuv420p",
+            "-threads", str(settings.ffmpeg_threads),
+            "-x264-params", "rc-lookahead=10:ref=1:bframes=0",
             "-c:a", "aac",
             "-b:a", "128k",
             str(part),
