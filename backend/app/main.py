@@ -36,7 +36,11 @@ from app.services.integrations.twitch_client import TwitchClient
 from app.services.integrations.youtube_client import YouTubeClient
 from app.services.integrations.youtube_live import YouTubeLiveManager
 from app.services.logging_service import log_event
-from app.services.pipeline import get_runtime_setting
+from app.services.pipeline import (
+    DEFAULT_LIVE_DESC_TEMPLATE,
+    DEFAULT_LIVE_TITLE_TEMPLATE,
+    get_runtime_setting,
+)
 from app.services.storage_manager import StorageManager
 from app.services.streaming.bridge_hub import dispatch_obs_command, get_effective_obs_health, obs_bridge_hub
 from app.services.streaming.multistream import MultistreamManager
@@ -102,6 +106,9 @@ class SettingsUpdateRequest(BaseModel):
     publishing_mode: str | None = None
     auto_render: bool | None = None
     auto_compilation: bool | None = None
+    auto_title_enabled: bool | None = None
+    live_title_template: str | None = None
+    live_description_template: str | None = None
 
 
 def require_api_auth(request: Request) -> None:
@@ -177,6 +184,9 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
             "publishing_mode": get_runtime_setting(db, "publishing_mode", settings.publishing_mode),
             "auto_render": get_runtime_setting(db, "auto_render", "true") == "true",
             "auto_compilation": get_runtime_setting(db, "auto_compilation", "true") == "true",
+            "auto_title_enabled": get_runtime_setting(db, "auto_title_enabled", "true") == "true",
+            "live_title_template": get_runtime_setting(db, "live_title_template", DEFAULT_LIVE_TITLE_TEMPLATE),
+            "live_description_template": get_runtime_setting(db, "live_description_template", DEFAULT_LIVE_DESC_TEMPLATE),
         },
         "kpis": {
             "streams": streams_count,
@@ -405,6 +415,27 @@ async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db
 
     if msg_type == "notification":
         sub_type = payload.get("subscription", {}).get("type", "")
+        if sub_type == "stream.online":
+            if get_runtime_setting(db, "auto_title_enabled", "true").lower() != "true":
+                log_event(db, "INFO", "twitch_eventsub", "Stream online received; auto-titling is disabled")
+                db.commit()
+                return {"received": True, "auto_title_skipped": True}
+            event = payload.get("event") or {}
+            job = JobQueueManager.enqueue(
+                db,
+                job_type="auto_title_live",
+                payload={
+                    "source": "eventsub_online",
+                    "msg_id": msg_id or "latest",
+                    "broadcaster_user_id": str(event.get("broadcaster_user_id") or ""),
+                },
+                idempotency_key=f"eventsub_online_{msg_id or 'latest'}",
+                priority=1,
+                delay_seconds=5,
+            )
+            log_event(db, "INFO", "twitch_eventsub", f"Stream online received; queued auto-title job #{job.id}")
+            db.commit()
+            return {"received": True, "job_id": job.id}
         if sub_type == "stream.offline":
             # Delay 90s so Twitch finishes publishing the archive VOD before we query /helix/videos
             job = JobQueueManager.enqueue(
@@ -431,7 +462,7 @@ async def twitch_eventsub_status() -> dict[str, Any]:
     offline_subs = [
         {"id": s.get("id"), "status": s.get("status"), "type": s.get("type"), "callback": s.get("transport", {}).get("callback")}
         for s in subs
-        if s.get("type") == "stream.offline"
+        if s.get("type") in ("stream.offline", "stream.online")
     ]
     return {"secret_configured": secret_set, "subscriptions": offline_subs}
 
@@ -452,13 +483,26 @@ async def register_twitch_eventsub(
             callback_url=callback_url,
             secret=secret,
         )
+        online_res = await twitch.register_eventsub_subscription(
+            event_type="stream.online",
+            broadcaster_user_id=broadcaster_user_id,
+            callback_url=callback_url,
+            secret=secret,
+        )
         sub = res.get("subscription") or {}
+        online_sub = online_res.get("subscription") or {}
         return {
             "already_registered": res.get("already_registered", False),
             "id": sub.get("id"),
             "status": sub.get("status"),
             "type": sub.get("type"),
             "callback": sub.get("transport", {}).get("callback"),
+            "online_subscription": {
+                "already_registered": online_res.get("already_registered", False),
+                "id": online_sub.get("id"),
+                "status": online_sub.get("status"),
+                "type": online_sub.get("type"),
+            },
         }
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Twitch EventSub registration failed: {type(exc).__name__}")
@@ -936,6 +980,12 @@ def update_settings(req: SettingsUpdateRequest, db: Session = Depends(get_db)) -
         updates["auto_render"] = "true" if req.auto_render else "false"
     if req.auto_compilation is not None:
         updates["auto_compilation"] = "true" if req.auto_compilation else "false"
+    if req.auto_title_enabled is not None:
+        updates["auto_title_enabled"] = "true" if req.auto_title_enabled else "false"
+    if req.live_title_template is not None and req.live_title_template.strip():
+        updates["live_title_template"] = req.live_title_template.strip()[:120]
+    if req.live_description_template is not None and req.live_description_template.strip():
+        updates["live_description_template"] = req.live_description_template.strip()[:2000]
 
     for k, v in updates.items():
         row = db.get(EngineSetting, k)

@@ -1329,3 +1329,184 @@ def test_resolve_manual_review_actions_concurrency_and_dismiss_blocks_reapproval
     with session_scope() as db:
         pj = db.get(PublishJob, pj_retry_id)
         assert pj.status == "published"
+
+
+def test_auto_title_live_stream_online_webhook_retry_and_settings(monkeypatch):
+    """EventSub stream.online -> Helix game -> update Restream YT broadcast (retry until present, preserve settings) + Twitch scope check."""
+    import hashlib
+    import hmac
+    import json
+    import uuid
+    import httpx
+    from fastapi.testclient import TestClient
+    from app.config import get_settings
+    from app.database import session_scope
+    from app.main import app
+    from app.models import BackgroundJob, EngineSetting
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.services.pipeline import handle_auto_title_live
+
+    s = get_settings()
+    monkeypatch.setattr(s, "twitch_eventsub_secret", "test_eventsub_secret")
+    monkeypatch.setattr(s, "api_auth_token", "test-secret-token")
+    monkeypatch.setattr(s, "twitch_client_id", "tw-cid")
+
+    with session_scope() as db:
+        db.merge(EngineSetting(key="youtube_refresh_token", value="yt-ref-tok"))
+        db.merge(EngineSetting(key="twitch_user_access_token", value="tw-user-tok"))
+        db.merge(EngineSetting(key="auto_title_enabled", value="true"))
+        db.commit()
+
+    # 1. Signed EventSub stream.online enqueues auto_title_live
+    client = TestClient(app)
+    msg_id = f"online_{uuid.uuid4().hex[:8]}"
+    msg_ts = "2027-01-02T14:00:00Z"
+    body_bytes = json.dumps({
+        "subscription": {"type": "stream.online"},
+        "event": {"broadcaster_user_id": "1623413145"},
+    }).encode("utf-8")
+    sig = "sha256=" + hmac.new(
+        b"test_eventsub_secret",
+        msg_id.encode("utf-8") + msg_ts.encode("utf-8") + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+    resp = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=body_bytes,
+        headers={
+            "Twitch-Eventsub-Message-Id": msg_id,
+            "Twitch-Eventsub-Message-Timestamp": msg_ts,
+            "Twitch-Eventsub-Message-Signature": sig,
+            "Twitch-Eventsub-Message-Type": "notification",
+            "Content-Type": "application/json",
+        },
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["job_id"]
+    with session_scope() as db:
+        bg = db.get(BackgroundJob, job_id)
+        assert bg is not None and bg.job_type == "auto_title_live"
+
+    # Mock Twitch Helix game_name + YouTube token refresh
+    async def _fake_status(self):
+        return {"configured": True, "user_id": "1623413145", "is_live": True, "game_name": "Elden Ring"}
+
+    async def _fake_yt_token(self, db=None):
+        return "yt-access-tok"
+
+    monkeypatch.setattr(TwitchClient, "get_channel_status", _fake_status)
+    monkeypatch.setattr(YouTubeClient, "_refresh_access_token", _fake_yt_token)
+    monkeypatch.setattr(YouTubeClient, "has_refresh_token", lambda self, db=None: True)
+
+    yt_state = {"broadcasts": [], "put_calls": [], "post_calls": 0, "tw_patch_calls": 0}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, data: dict):
+            self.status_code = status_code
+            self._data = data
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                req = httpx.Request("PATCH", "https://api.twitch.tv/helix/channels")
+                raise httpx.HTTPStatusError("err", request=req, response=httpx.Response(self.status_code, request=req))
+        def json(self):
+            return self._data
+
+    class _FakeAsyncClient:
+        def __init__(self, *a, **kw):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def get(self, url, **kw):
+            return _FakeResp(200, {"items": yt_state["broadcasts"]})
+        async def put(self, url, **kw):
+            yt_state["put_calls"].append({"url": url, "params": kw.get("params"), "json": kw.get("json")})
+            return _FakeResp(200, {"id": "restream_bc_1"})
+        async def post(self, url, **kw):
+            yt_state["post_calls"] += 1
+            return _FakeResp(200, {})
+        async def patch(self, url, **kw):
+            yt_state["tw_patch_calls"] += 1
+            return _FakeResp(403, {"error": "Forbidden", "message": "Missing scope"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    # 2. First attempt: Restream hasn't created the YT broadcast yet -> raises for retry, 0 POSTs
+    import pytest
+    with session_scope() as db:
+        with pytest.raises(RuntimeError, match="Active YouTube broadcast not found"):
+            handle_auto_title_live(db, {})
+    assert yt_state["post_calls"] == 0
+    assert len(yt_state["put_calls"]) == 0
+
+    # 3. Second attempt: Restream broadcast is live -> updates title & description, preserves snippet fields, no POST
+    yt_state["broadcasts"] = [{
+        "id": "restream_bc_1",
+        "snippet": {
+            "title": "Restream Default Title",
+            "description": "Old",
+            "scheduledStartTime": "2027-01-02T14:00:00Z",
+            "defaultLanguage": "en",
+        },
+        "status": {"lifeCycleStatus": "live", "privacyStatus": "public"},
+    }]
+    with session_scope() as db:
+        res = handle_auto_title_live(db, {})
+
+    assert res["game_name"] == "Elden Ring"
+    assert res["title"] == "Elden Ring Live Gameplay | hlbk_24k"
+    assert yt_state["post_calls"] == 0  # Never creates a second broadcast
+    assert len(yt_state["put_calls"]) == 1
+    put = yt_state["put_calls"][0]
+    assert put["params"] == {"part": "id,snippet"}
+    assert put["json"]["id"] == "restream_bc_1"
+    assert put["json"]["snippet"]["title"] == "Elden Ring Live Gameplay | hlbk_24k"
+    assert "Elden Ring" in put["json"]["snippet"]["description"]
+    assert "https://twitch.tv/hlbk_24k" in put["json"]["snippet"]["description"]
+    assert "#gaming" in put["json"]["snippet"]["description"]
+    assert "#livestream" in put["json"]["snippet"]["description"]
+    assert put["json"]["snippet"]["scheduledStartTime"] == "2027-01-02T14:00:00Z"
+    assert "status" not in put["json"]  # Privacy and category untouched
+    assert res["twitch"]["status"] == "scope_required"
+    assert res["twitch"]["required_scope"] == "channel:manage:broadcast"
+
+    # 4. Settings update (editable templates + toggle off)
+    headers = {"Authorization": "Bearer test-secret-token"}
+    r_set = client.post(
+        "/api/settings",
+        headers=headers,
+        json={
+            "auto_title_enabled": False,
+            "live_title_template": "[LIVE] {game} • hlbk_24k",
+            "live_description_template": "Streaming {game} at https://twitch.tv/hlbk_24k #gaming #livestream",
+        },
+    )
+    assert r_set.status_code == 200
+    r_ov = client.get("/api/overview", headers=headers)
+    assert r_ov.status_code == 200
+    rt = r_ov.json()["runtime"]
+    assert rt["auto_title_enabled"] is False
+    assert rt["live_title_template"] == "[LIVE] {game} • hlbk_24k"
+
+    msg_id2 = f"online_{uuid.uuid4().hex[:8]}"
+    sig2 = "sha256=" + hmac.new(
+        b"test_eventsub_secret",
+        msg_id2.encode("utf-8") + msg_ts.encode("utf-8") + body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    r_off = client.post(
+        "/api/webhooks/twitch-eventsub",
+        content=body_bytes,
+        headers={
+            "Twitch-Eventsub-Message-Id": msg_id2,
+            "Twitch-Eventsub-Message-Timestamp": msg_ts,
+            "Twitch-Eventsub-Message-Signature": sig2,
+            "Twitch-Eventsub-Message-Type": "notification",
+            "Content-Type": "application/json",
+        },
+    )
+    assert r_off.status_code == 200
+    assert r_off.json().get("auto_title_skipped") is True

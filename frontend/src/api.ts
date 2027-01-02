@@ -86,7 +86,14 @@ export const api = {
   workerTick: () =>
     request<any>("/api/worker/tick", { method: "POST" }),
 
-  updateSettings: (payload: { publishing_mode?: string; auto_render?: boolean; auto_compilation?: boolean }) =>
+  updateSettings: (payload: {
+    publishing_mode?: string;
+    auto_render?: boolean;
+    auto_compilation?: boolean;
+    auto_title_enabled?: boolean;
+    live_title_template?: string;
+    live_description_template?: string;
+  }) =>
     request<any>("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

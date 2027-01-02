@@ -33,7 +33,7 @@ class TwitchClient:
                 "response_type": "code",
                 "client_id": self.settings.twitch_client_id,
                 "redirect_uri": self.settings.twitch_redirect_uri,
-                "scope": "channel:manage:clips clips:edit user:read:email",
+                "scope": "channel:manage:clips clips:edit channel:manage:broadcast user:read:email",
                 "state": state,
             }
         )
@@ -331,13 +331,74 @@ class TwitchClient:
             resp.raise_for_status()
             return resp.json().get("data", [])
 
-    async def register_stream_offline_eventsub(
+    async def update_channel_title(self, title: str, db: Any = None) -> dict[str, Any]:
+        """Update the Twitch channel title via PATCH /helix/channels (requires channel:manage:broadcast)."""
+        from app.models import EngineSetting
+
+        user_token = ""
+        refresh_tok = ""
+        if db is not None:
+            row = db.get(EngineSetting, "twitch_user_access_token")
+            r_row = db.get(EngineSetting, "twitch_user_refresh_token")
+            user_token = row.value if row else ""
+            refresh_tok = r_row.value if r_row else ""
+        if not user_token:
+            user_token = self.settings.twitch_access_token
+        if not user_token:
+            return {
+                "updated": False,
+                "status": "scope_required",
+                "required_scope": "channel:manage:broadcast",
+                "reason": "Twitch User OAuth token with channel:manage:broadcast scope required",
+            }
+
+        status = await self.get_channel_status()
+        broadcaster_id = status.get("user_id")
+        if not broadcaster_id:
+            return {"updated": False, "status": "failed", "reason": "Unable to resolve Twitch broadcaster_id"}
+
+        headers = {"Client-ID": self.settings.twitch_client_id, "Authorization": f"Bearer {user_token}"}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.patch(
+                f"{self.BASE_URL}/channels",
+                params={"broadcaster_id": str(broadcaster_id)},
+                headers=headers,
+                json={"title": title[:140]},
+            )
+            if resp.status_code == 401 and refresh_tok and self.settings.twitch_client_secret:
+                refreshed = await self.refresh_user_token(refresh_tok)
+                user_token = refreshed.get("access_token", "")
+                if user_token and db is not None:
+                    db.merge(EngineSetting(key="twitch_user_access_token", value=user_token))
+                    if refreshed.get("refresh_token"):
+                        db.merge(EngineSetting(key="twitch_user_refresh_token", value=refreshed["refresh_token"]))
+                    db.flush()
+                headers["Authorization"] = f"Bearer {user_token}"
+                resp = await client.patch(
+                    f"{self.BASE_URL}/channels",
+                    params={"broadcaster_id": str(broadcaster_id)},
+                    headers=headers,
+                    json={"title": title[:140]},
+                )
+
+            if resp.status_code in (401, 403):
+                return {
+                    "updated": False,
+                    "status": "scope_required",
+                    "required_scope": "channel:manage:broadcast",
+                    "reason": f"Twitch channel update rejected ({resp.status_code}): re-authorize with channel:manage:broadcast",
+                }
+            resp.raise_for_status()
+            return {"updated": True, "status": "updated", "title": title[:140]}
+
+    async def register_eventsub_subscription(
         self,
+        event_type: str,
         broadcaster_user_id: str,
         callback_url: str,
         secret: str,
     ) -> dict[str, Any]:
-        """Register stream.offline webhook subscription with Twitch EventSub."""
+        """Register a Twitch EventSub webhook subscription (e.g. stream.online, stream.offline)."""
         if not (self.settings.twitch_client_id and self.settings.twitch_client_secret):
             raise RuntimeError("TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET are required")
         if not secret:
@@ -348,7 +409,7 @@ class TwitchClient:
             cond = sub.get("condition", {})
             tr = sub.get("transport", {})
             if (
-                sub.get("type") == "stream.offline"
+                sub.get("type") == event_type
                 and cond.get("broadcaster_user_id") == broadcaster_user_id
                 and tr.get("callback") == callback_url
                 and sub.get("status") in ("enabled", "webhook_callback_verification_pending")
@@ -361,7 +422,7 @@ class TwitchClient:
                 f"{self.BASE_URL}/eventsub/subscriptions",
                 headers=headers,
                 json={
-                    "type": "stream.offline",
+                    "type": event_type,
                     "version": "1",
                     "condition": {"broadcaster_user_id": broadcaster_user_id},
                     "transport": {
@@ -374,3 +435,17 @@ class TwitchClient:
             resp.raise_for_status()
             data = resp.json().get("data", [])
             return {"already_registered": False, "subscription": data[0] if data else None}
+
+    async def register_stream_offline_eventsub(
+        self,
+        broadcaster_user_id: str,
+        callback_url: str,
+        secret: str,
+    ) -> dict[str, Any]:
+        """Register stream.offline webhook subscription with Twitch EventSub."""
+        return await self.register_eventsub_subscription(
+            event_type="stream.offline",
+            broadcaster_user_id=broadcaster_user_id,
+            callback_url=callback_url,
+            secret=secret,
+        )

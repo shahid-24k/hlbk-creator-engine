@@ -582,6 +582,48 @@ def handle_sync_twitch_vods(db: Session, payload: dict[str, Any]) -> dict[str, A
     return {"synced_stream_ids": ingested}
 
 
+DEFAULT_LIVE_TITLE_TEMPLATE = "{game} Live Gameplay | hlbk_24k"
+DEFAULT_LIVE_DESC_TEMPLATE = (
+    "Playing {game} live!\n"
+    "Watch live on Twitch: https://twitch.tv/hlbk_24k\n\n"
+    "#gaming #livestream"
+)
+
+
+def handle_auto_title_live(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
+    """On Twitch stream.online: fetch game from Helix, update active YouTube broadcast & Twitch title."""
+    from app.services.integrations.twitch_client import TwitchClient
+    from app.services.integrations.youtube_live import YouTubeLiveManager
+
+    if get_runtime_setting(db, "auto_title_enabled", "true").lower() != "true":
+        return {"skipped": True, "reason": "auto_title_enabled is false"}
+
+    twitch = TwitchClient()
+    status = asyncio.run(twitch.get_channel_status())
+    game_name = str(status.get("game_name") or "").strip()
+    if not status.get("is_live") or not game_name or game_name in ("Offline", "Unavailable", "Any Game (Universal Mode)"):
+        raise RuntimeError("Twitch stream not live or game_name unavailable in Helix yet; will retry")
+
+    title_tpl = get_runtime_setting(db, "live_title_template", DEFAULT_LIVE_TITLE_TEMPLATE)
+    desc_tpl = get_runtime_setting(db, "live_description_template", DEFAULT_LIVE_DESC_TEMPLATE)
+    title = title_tpl.replace("{game}", game_name)[:100]
+    description = desc_tpl.replace("{game}", game_name)[:5000]
+
+    yt_live = YouTubeLiveManager()
+    yt_res = asyncio.run(yt_live.update_active_broadcast_metadata(db, title=title, description=description))
+    tw_res = asyncio.run(twitch.update_channel_title(title=title, db=db))
+
+    log_event(
+        db,
+        "INFO",
+        "live_auto_title",
+        f"Auto-titled live broadcast for '{game_name}': YT={yt_res.get('broadcast_id')}, Twitch={tw_res.get('status')}",
+        {"game_name": game_name, "youtube": yt_res, "twitch": tw_res},
+    )
+    db.commit()
+    return {"game_name": game_name, "title": title, "youtube": yt_res, "twitch": tw_res}
+
+
 JOB_HANDLERS = {
     "analyze_stream": handle_analyze_stream,
     "render_short": handle_render_short,
@@ -590,6 +632,7 @@ JOB_HANDLERS = {
     "publish_twitch": handle_publish_twitch,
     "cleanup_storage": handle_cleanup_storage,
     "sync_twitch_vods": handle_sync_twitch_vods,
+    "auto_title_live": handle_auto_title_live,
 }
 
 

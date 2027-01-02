@@ -45,6 +45,8 @@ export default function App() {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [streamKeyDrafts, setStreamKeyDrafts] = useState<Record<string, string>>({});
   const [restreamDraft, setRestreamDraft] = useState("");
+  const [liveTitleDraft, setLiveTitleDraft] = useState<string | null>(null);
+  const [liveDescDraft, setLiveDescDraft] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
 
@@ -1380,9 +1382,81 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="glass-panel rounded-xl p-5 space-y-3">
-                    <div className="flex justify-between items-center">
-                      <h2 className="text-sm font-semibold">Storage & Cleanup</h2>
+                  <div className="glass-panel rounded-xl p-5 space-y-3 md:col-span-2">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h2 className="text-sm font-semibold">Live Stream Auto-Titling</h2>
+                        <p className="text-xs text-slate-400">
+                          On Twitch <code className="text-violet-300">stream.online</code>, detects the game from Helix and updates your active Restream YouTube broadcast (and Twitch title if permitted). Use <code className="text-violet-300">{"{game}"}</code> as placeholder.
+                        </p>
+                      </div>
+                      <button
+                        onClick={async () => {
+                          await api.updateSettings({ auto_title_enabled: !overview?.runtime?.auto_title_enabled });
+                          await loadAll();
+                        }}
+                        className={`px-3 py-1 rounded-lg text-xs font-medium border ${
+                          overview?.runtime?.auto_title_enabled
+                            ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30"
+                            : "bg-slate-700/60 text-slate-300 border-white/10"
+                        }`}
+                      >
+                        {overview?.runtime?.auto_title_enabled ? "Auto-Title: ON" : "Auto-Title: OFF"}
+                      </button>
+                    </div>
+                    <div className="space-y-2">
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Title Template</label>
+                        <input
+                          type="text"
+                          value={liveTitleDraft ?? overview?.runtime?.live_title_template ?? "{game} Live Gameplay | hlbk_24k"}
+                          onChange={(e) => setLiveTitleDraft(e.target.value)}
+                          className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">Description Template</label>
+                        <textarea
+                          rows={3}
+                          value={
+                            liveDescDraft ??
+                            overview?.runtime?.live_description_template ??
+                            "Playing {game} live!\nWatch live on Twitch: https://twitch.tv/hlbk_24k\n\n#gaming #livestream"
+                          }
+                          onChange={(e) => setLiveDescDraft(e.target.value)}
+                          className="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white"
+                        />
+                      </div>
+                      <button
+                        onClick={async () => {
+                          setBusyMsg("Saving live stream templates...");
+                          try {
+                            await api.updateSettings({
+                              live_title_template:
+                                liveTitleDraft ?? overview?.runtime?.live_title_template ?? "{game} Live Gameplay | hlbk_24k",
+                              live_description_template:
+                                liveDescDraft ??
+                                overview?.runtime?.live_description_template ??
+                                "Playing {game} live!\nWatch live on Twitch: https://twitch.tv/hlbk_24k\n\n#gaming #livestream",
+                            });
+                            setLiveTitleDraft(null);
+                            setLiveDescDraft(null);
+                            await loadAll();
+                            setBusyMsg("Live stream templates saved.");
+                          } finally {
+                            setTimeout(() => setBusyMsg(null), 3000);
+                          }
+                        }}
+                        className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-medium transition"
+                      >
+                        Save Templates
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="glass-panel rounded-xl p-5 space-y-3">
+                      <div className="flex justify-between items-center">
+                        <h2 className="text-sm font-semibold">Storage & Cleanup</h2>
                       <button
                         onClick={async () => { await api.cleanupStorage(); await loadAll(); }}
                         className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/15 text-xs"

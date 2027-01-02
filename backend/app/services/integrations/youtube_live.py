@@ -191,3 +191,63 @@ class YouTubeLiveManager:
             "ingestion_address": ingestion.get("ingestionAddress", "rtmp://a.rtmp.youtube.com/live2"),
             "vertical_encoder_configured": self._has_vertical_encoder_key(db),
         }
+
+    async def update_active_broadcast_metadata(
+        self,
+        db: Session,
+        title: str,
+        description: str,
+    ) -> dict[str, Any]:
+        """Find the active YouTube broadcast (e.g. created by Restream) and update ONLY title & description.
+
+        Preserves existing privacy, category, and other broadcast settings; never creates a second broadcast.
+        Raises RuntimeError if no active broadcast exists yet so the job queue retries.
+        """
+        if not self.yt.has_refresh_token(db):
+            raise RuntimeError("YouTube OAuth refresh token not configured")
+
+        token = await self.yt._refresh_access_token(db)
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(
+                f"{self.API_BASE}/liveBroadcasts",
+                params={"part": "id,snippet,status", "mine": "true", "broadcastType": "all"},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items", [])
+
+            active_broadcast = None
+            priority_order = {"live": 0, "testing": 1, "ready": 2, "created": 3}
+            best_rank = 99
+            for b in items:
+                life_cycle = b.get("status", {}).get("lifeCycleStatus", "")
+                if life_cycle not in priority_order:
+                    continue
+                rank = priority_order[life_cycle]
+                if rank < best_rank:
+                    best_rank = rank
+                    active_broadcast = b
+
+            if not active_broadcast:
+                raise RuntimeError("Active YouTube broadcast not found yet; will retry")
+
+            bid = active_broadcast["id"]
+            snippet = dict(active_broadcast.get("snippet") or {})
+            snippet["title"] = title[:100]
+            snippet["description"] = description[:5000]
+
+            put_resp = await client.put(
+                f"{self.API_BASE}/liveBroadcasts",
+                params={"part": "id,snippet"},
+                headers=headers,
+                json={"id": bid, "snippet": snippet},
+            )
+            put_resp.raise_for_status()
+            return {
+                "updated": True,
+                "broadcast_id": bid,
+                "watch_url": f"https://youtube.com/watch?v={bid}",
+                "title": snippet["title"],
+                "privacy_status": (active_broadcast.get("status") or {}).get("privacyStatus"),
+            }
