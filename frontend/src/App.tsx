@@ -856,16 +856,28 @@ export default function App() {
                         {c.platforms && (
                           <div className="flex flex-wrap gap-1.5 pt-1 text-[10px]">
                             {c.platforms.youtube && (
-                              <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/25">
-                                YT: {c.platforms.youtube.status}
+                              <span
+                                className={`px-2 py-0.5 rounded border ${
+                                  c.platforms.youtube.status === "manual_review"
+                                    ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
+                                    : "bg-rose-500/15 text-rose-300 border-rose-500/25"
+                                }`}
+                              >
+                                YT: {c.platforms.youtube.status === "manual_review" ? "Manual Review" : c.platforms.youtube.status}
                                 {c.platforms.youtube.url && (
                                   <> • <a href={c.platforms.youtube.url} target="_blank" rel="noreferrer" className="underline">Watch</a></>
                                 )}
                               </span>
                             )}
                             {c.platforms.twitch && (
-                              <span className="px-2 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-500/25">
-                                Twitch: {c.platforms.twitch.status}
+                              <span
+                                className={`px-2 py-0.5 rounded border ${
+                                  c.platforms.twitch.status === "manual_review"
+                                    ? "bg-amber-500/20 text-amber-300 border-amber-500/30"
+                                    : "bg-purple-500/15 text-purple-300 border-purple-500/25"
+                                }`}
+                              >
+                                Twitch: {c.platforms.twitch.status === "manual_review" ? "Manual Review" : c.platforms.twitch.status}
                                 {c.platforms.twitch.url && (
                                   <> • <a href={c.platforms.twitch.url} target="_blank" rel="noreferrer" className="underline">Clip</a></>
                                 )}
@@ -920,7 +932,19 @@ export default function App() {
                           <td className="py-2.5">#{p.id}</td>
                           <td>Clip #{p.clip_id}</td>
                           <td className="capitalize">{p.platform}</td>
-                          <td><span className="px-2 py-0.5 rounded bg-white/10">{p.status}</span></td>
+                          <td>
+                            <span
+                              className={`px-2 py-0.5 rounded ${
+                                p.status === "manual_review"
+                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/30 font-medium"
+                                  : p.status === "published"
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-white/10"
+                              }`}
+                            >
+                              {p.status === "manual_review" ? "MANUAL REVIEW" : p.status}
+                            </span>
+                          </td>
                           <td>{p.pinned_comment_posted ? "Posted" : "Pending/Safe"}</td>
                           <td className="text-slate-400">{p.external_url || p.error_message || "—"}</td>
                         </tr>

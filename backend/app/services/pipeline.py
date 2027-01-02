@@ -250,6 +250,59 @@ def handle_render_compilation(db: Session, payload: dict[str, Any]) -> dict[str,
     return {"clip_id": clip.id, "file_path": clip.file_path}
 
 
+_RETRYABLE_PUBLISH_STATUSES = {
+    "failed",
+    "skipped_safe_mode",
+    "skipped_offline_vod",
+    "auth_required",
+    "unconfigured",
+    "skipped_no_vod",
+}
+
+
+def _begin_publish_attempt(db: Session, clip: GeneratedClip, platform: str) -> tuple[PublishJob | None, dict[str, Any] | None]:
+    """Atomically check existing PublishJob state and commit 'uploading' BEFORE external API call."""
+    stmt = select(PublishJob).where(
+        PublishJob.clip_id == clip.id,
+        PublishJob.platform == platform,
+    )
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+
+    rows = db.scalars(stmt).all()
+    for r in rows:
+        if r.status == "published":
+            return None, {"deduplicated": True, "publish_job_id": r.id, "external_url": r.external_url}
+        if r.status == "uploading":
+            r.status = "manual_review"
+            r.error_message = "Unresolved upload (worker interrupted or concurrent attempt); verify on platform before retrying"
+            clip.publish_status = "manual_review"
+            db.commit()
+            log_event(
+                db,
+                "WARNING",
+                f"{platform}_publisher",
+                f"Clip #{clip.id} {platform} publish marked manual_review due to unresolved 'uploading' state",
+            )
+            db.commit()
+            return None, {"manual_review": True, "publish_job_id": r.id, "status": "manual_review"}
+        if r.status == "manual_review":
+            return None, {"manual_review": True, "publish_job_id": r.id, "status": "manual_review"}
+
+    # Reuse a retryable row (failed / skipped_safe_mode) or create a new PublishJob
+    pub_job = next((r for r in rows if r.status in _RETRYABLE_PUBLISH_STATUSES), None)
+    if pub_job is None:
+        pub_job = PublishJob(clip_id=clip.id, platform=platform, status="uploading")
+        db.add(pub_job)
+    else:
+        pub_job.status = "uploading"
+        pub_job.error_message = None
+
+    clip.publish_status = "uploading"
+    db.commit()  # Committed BEFORE calling external API so crashes leave 'uploading' visible
+    return pub_job, None
+
+
 def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, Any]:
     clip_id = int(payload["clip_id"])
     clip = db.get(GeneratedClip, clip_id)
@@ -265,38 +318,31 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
         if not JobQueueManager.owns_lease(db, int(job_id), str(worker_id)):
             raise RuntimeError(f"Worker {worker_id} lost lease before YouTube publish for clip #{clip_id}")
 
-    # Duplicate publish prevention
-    existing_pub = db.scalar(
-        select(PublishJob).where(
-            PublishJob.clip_id == clip.id,
-            PublishJob.platform == "youtube",
-            PublishJob.status == "published",
-        )
-    )
-    if existing_pub:
-        return {"deduplicated": True, "publish_job_id": existing_pub.id, "external_url": existing_pub.external_url}
-
-    pub_job = PublishJob(
-        clip_id=clip.id,
-        platform="youtube",
-        status="uploading",
-    )
-    db.add(pub_job)
-    db.flush()
+    pub_job, early_result = _begin_publish_attempt(db, clip, "youtube")
+    if early_result is not None:
+        return early_result
+    assert pub_job is not None
 
     yt = YouTubeClient()
     tags = [t.lstrip("#") for t in clip.hashtags.split() if t.strip()]
 
-    res = asyncio.run(
-        yt.upload_video(
-            db=db,
-            file_path=clip.file_path,
-            title=clip.title,
-            description=clip.description,
-            tags=tags,
-            pinned_comment=clip.pinned_comment,
+    try:
+        res = asyncio.run(
+            yt.upload_video(
+                db=db,
+                file_path=clip.file_path,
+                title=clip.title,
+                description=clip.description,
+                tags=tags,
+                pinned_comment=clip.pinned_comment,
+            )
         )
-    )
+    except Exception as exc:
+        pub_job.status = "failed"
+        pub_job.error_message = str(exc)[:500]
+        clip.publish_status = "failed"
+        db.commit()
+        raise
 
     pub_job.status = res["status"]
     pub_job.external_video_id = res.get("external_video_id")
@@ -306,7 +352,7 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
     if res.get("simulated"):
         pub_job.error_message = res.get("reason")
     clip.publish_status = "published" if res["status"] == "published" else res["status"]
-    db.flush()
+    db.commit()  # Committed immediately after API returns, independent of job completion
 
     log_event(
         db,
@@ -315,6 +361,7 @@ def handle_publish_youtube(db: Session, payload: dict[str, Any]) -> dict[str, An
         f"YouTube publish for clip #{clip.id}: {pub_job.status}",
         {"clip_id": clip.id, "simulated": res.get("simulated"), "url": pub_job.external_url},
     )
+    db.commit()
     return {"publish_job_id": pub_job.id, **res}
 
 
@@ -336,24 +383,15 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         if not JobQueueManager.owns_lease(db, int(job_id), str(worker_id)):
             raise RuntimeError(f"Worker {worker_id} lost lease before Twitch clip publish for clip #{clip_id}")
 
-    existing_pub = db.scalar(
-        select(PublishJob).where(
-            PublishJob.clip_id == clip.id,
-            PublishJob.platform == "twitch",
-            PublishJob.status == "published",
-        )
-    )
-    if existing_pub:
-        return {"deduplicated": True, "publish_job_id": existing_pub.id, "external_url": existing_pub.external_url}
-
-    pub_job = PublishJob(clip_id=clip.id, platform="twitch", status="uploading", quota_cost=0)
-    db.add(pub_job)
-    db.flush()
+    pub_job, early_result = _begin_publish_attempt(db, clip, "twitch")
+    if early_result is not None:
+        return early_result
+    assert pub_job is not None
 
     if settings.dev_safe_mode:
         pub_job.status = "skipped_safe_mode"
         pub_job.error_message = "DEV_SAFE_MODE=true"
-        db.flush()
+        db.commit()
         return {"publish_job_id": pub_job.id, "status": pub_job.status, "simulated": True}
 
     stream = db.get(StreamSession, clip.stream_id)
@@ -361,7 +399,7 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
     if not ext_id.startswith("twitch_vod_"):
         pub_job.status = "skipped_no_vod"
         pub_job.error_message = "Clip source is not a Twitch VOD"
-        db.flush()
+        db.commit()
         return {"publish_job_id": pub_job.id, "status": pub_job.status}
 
     vod_id = ext_id.replace("twitch_vod_", "", 1)
@@ -374,21 +412,28 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         vod_offset = int(round(dur))
 
     twitch = TwitchClient()
-    res = asyncio.run(
-        twitch.create_clip_from_vod(
-            vod_id=vod_id,
-            vod_offset=vod_offset,
-            duration=dur,
-            title=clip.title,
-            db=db,
+    try:
+        res = asyncio.run(
+            twitch.create_clip_from_vod(
+                vod_id=vod_id,
+                vod_offset=vod_offset,
+                duration=dur,
+                title=clip.title,
+                db=db,
+            )
         )
-    )
+    except Exception as exc:
+        pub_job.status = "failed"
+        pub_job.error_message = str(exc)[:500]
+        db.commit()
+        raise
+
     pub_job.status = res.get("status", "failed")
     pub_job.external_video_id = res.get("clip_id")
     pub_job.external_url = res.get("url")
     if not res.get("created"):
         pub_job.error_message = res.get("reason")
-    db.flush()
+    db.commit()  # Committed immediately after API returns, independent of job completion
 
     log_event(
         db,
@@ -397,6 +442,7 @@ def handle_publish_twitch(db: Session, payload: dict[str, Any]) -> dict[str, Any
         f"Twitch VOD clip publish for clip #{clip.id} (vod {vod_id}): {pub_job.status}",
         {"clip_id": clip.id, "vod_id": vod_id, "url": pub_job.external_url},
     )
+    db.commit()
     return {"publish_job_id": pub_job.id, **res}
 
 

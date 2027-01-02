@@ -923,3 +923,105 @@ def test_concurrent_claimers_and_postgres_skip_locked_sql():
     # Verify Postgres FOR UPDATE SKIP LOCKED compiles cleanly
     pg_sql = str(select(BackgroundJob).limit(1).with_for_update(skip_locked=True).compile(dialect=postgresql.dialect()))
     assert "FOR UPDATE SKIP LOCKED" in pg_sql
+
+
+def test_publish_two_phase_commit_crash_retry_and_manual_review(monkeypatch, tmp_path: Path):
+    """Verify: (1) crash after successful upload commits result & retry never re-uploads,
+    (2) unresolved 'uploading' marks manual_review without re-uploading,
+    (3) definite failure remains retryable."""
+    from app.config import get_settings
+    from app.models import GeneratedClip, PublishJob, StreamSession
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.services.pipeline import handle_publish_youtube
+
+    init_db()
+    s = get_settings()
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+
+    clip_file = tmp_path / "p2_clip.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+
+    with session_scope() as db:
+        st = StreamSession(title="S2", game_title="G", source_type="local", source_path=str(clip_file))
+        db.add(st)
+        db.flush()
+        c1 = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash="twophase_c1", title="C1",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        c2 = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash="twophase_c2", title="C2",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        c3 = GeneratedClip(
+            stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+            file_path=str(clip_file), content_hash="twophase_c3", title="C3",
+            description="D", pinned_comment="P", approval_status="approved",
+        )
+        db.add_all([c1, c2, c3])
+        db.flush()
+        c1_id, c2_id, c3_id = c1.id, c2.id, c3.id
+
+    # 1. Crash after successful upload: upload_video succeeds, then complete() fails
+    calls = {"c1": 0, "c2": 0, "c3": 0}
+
+    async def _ok_upload(*a, **kw):
+        calls["c1"] += 1
+        return {
+            "simulated": False, "status": "published", "external_video_id": "yt_crash_1",
+            "external_url": "https://youtube.com/watch?v=yt_crash_1", "pinned_comment_posted": True, "quota_cost": 1650,
+        }
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _ok_upload)
+    orig_complete = JobQueueManager.complete
+    monkeypatch.setattr(JobQueueManager, "complete", lambda *a, **kw: False)  # Simulate failure after upload
+
+    with session_scope() as db:
+        JobQueueManager.enqueue(db, "publish_youtube", {"clip_id": c1_id}, idempotency_key=f"tp_c1_{c1_id}", priority=0)
+    run_once("crash-w1")
+    assert calls["c1"] == 1
+
+    # Retry with normal complete(): must NOT call upload_video a second time
+    monkeypatch.setattr(JobQueueManager, "complete", orig_complete)
+    with session_scope() as db:
+        j = db.query(BackgroundJob).filter_by(idempotency_key=f"tp_c1_{c1_id}").first()
+        j.next_run_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    run_once("crash-w2")
+    assert calls["c1"] == 1
+
+    # 2. Unresolved 'uploading' record -> marks manual_review and never calls upload_video
+    with session_scope() as db:
+        db.add(PublishJob(clip_id=c2_id, platform="youtube", status="uploading"))
+
+    async def _c2_upload(*a, **kw):
+        calls["c2"] += 1
+        return {"status": "published"}
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _c2_upload)
+    with session_scope() as db:
+        res2 = handle_publish_youtube(db, {"clip_id": c2_id})
+        assert res2["status"] == "manual_review"
+    assert calls["c2"] == 0
+
+    # 3. Definite failure -> marked failed, then retryable and succeeds
+    async def _fail_then_ok(*a, **kw):
+        calls["c3"] += 1
+        if calls["c3"] == 1:
+            raise RuntimeError("502 Bad Gateway")
+        return {
+            "simulated": False, "status": "published", "external_video_id": "yt_ok_3",
+            "external_url": "https://youtube.com/watch?v=yt_ok_3", "pinned_comment_posted": True, "quota_cost": 1650,
+        }
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _fail_then_ok)
+    with session_scope() as db:
+        with pytest.raises(RuntimeError, match="502 Bad Gateway"):
+            handle_publish_youtube(db, {"clip_id": c3_id})
+        pj3 = db.query(PublishJob).filter_by(clip_id=c3_id, platform="youtube").first()
+        assert pj3.status == "failed"
+
+        res3 = handle_publish_youtube(db, {"clip_id": c3_id})
+        assert res3["status"] == "published"
+    assert calls["c3"] == 2

@@ -545,23 +545,23 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
     job_id = None
     twitch_job_id = None
     if auto_publish:
-        yt_published = db.scalar(
+        yt_blocked = db.scalar(
             select(PublishJob).where(
                 PublishJob.clip_id == clip.id,
                 PublishJob.platform == "youtube",
-                PublishJob.status == "published",
+                PublishJob.status.in_(["published", "uploading", "manual_review"]),
             )
         )
-        tw_published = db.scalar(
+        tw_blocked = db.scalar(
             select(PublishJob).where(
                 PublishJob.clip_id == clip.id,
                 PublishJob.platform == "twitch",
-                PublishJob.status == "published",
+                PublishJob.status.in_(["published", "uploading", "manual_review"]),
             )
         )
-        if not yt_published or not tw_published:
+        if not yt_blocked or not tw_blocked:
             clip.publish_status = "queued"
-        if not yt_published:
+        if not yt_blocked:
             job = JobQueueManager.enqueue(
                 db,
                 job_type="publish_youtube",
@@ -571,7 +571,7 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
                 allow_requeue_completed=True,
             )
             job_id = job.id
-        if not tw_published:
+        if not tw_blocked:
             tw_job = JobQueueManager.enqueue(
                 db,
                 job_type="publish_twitch",
