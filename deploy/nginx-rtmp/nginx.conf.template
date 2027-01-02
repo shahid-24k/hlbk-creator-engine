@@ -16,7 +16,7 @@ rtmp {
             record_unique on;
 
             # Auto-notify HLBK backend API when stream finishes so cloud worker processes it
-            on_record_done http://api:8000/api/streams/rtmp-webhook;
+            on_record_done http://api:8000/api/streams/rtmp-webhook${RTMP_WEBHOOK_QUERY};
 
             # Simultaneous push to Twitch (hlbk_24k) + YouTube Live (substituted at container start)
             ${TWITCH_PUSH_LINE}

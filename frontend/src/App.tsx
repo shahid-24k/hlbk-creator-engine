@@ -18,7 +18,7 @@ import {
   Youtube,
   Twitch,
 } from "lucide-react";
-import { api, resolveMediaUrl } from "./api";
+import { api, getStoredApiToken, resolveMediaUrl, setStoredApiToken } from "./api";
 
 type Tab = "overview" | "setup" | "streams" | "clips" | "publishing" | "streaming" | "system";
 
@@ -45,6 +45,8 @@ export default function App() {
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [streamKeyDrafts, setStreamKeyDrafts] = useState<Record<string, string>>({});
   const [restreamDraft, setRestreamDraft] = useState("");
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
 
   const loadAll = async () => {
     try {
@@ -71,7 +73,11 @@ export default function App() {
       setStreaming(sm);
       setLogs(lg);
       setSetupStatus(su);
+      setAuthRequired(false);
     } catch (e: any) {
+      if (e?.status === 401) {
+        setAuthRequired(true);
+      }
       setError(e.message || "Failed to connect to HLBK Creator Engine API");
     } finally {
       setLoading(false);
@@ -195,6 +201,48 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-5 py-6 space-y-6">
+        {authRequired && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setStoredApiToken(tokenInput);
+              setTokenInput("");
+              await loadAll();
+            }}
+            className="glass-panel rounded-xl p-5 border border-violet-500/40 flex flex-wrap items-center gap-3"
+          >
+            <div className="flex-1 min-w-[240px]">
+              <div className="text-sm font-semibold text-white">API Authentication Required</div>
+              <div className="text-xs text-slate-400">
+                Enter your runtime <code className="text-violet-300">API_AUTH_TOKEN</code> (stored only in your browser session).
+              </div>
+            </div>
+            <input
+              type="password"
+              autoComplete="off"
+              placeholder="Paste API_AUTH_TOKEN"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              className="bg-black/50 border border-white/15 rounded-lg px-3 py-1.5 text-xs text-white min-w-[240px]"
+            />
+            <button
+              type="submit"
+              disabled={!tokenInput.trim()}
+              className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white text-xs font-medium transition"
+            >
+              Unlock Dashboard
+            </button>
+            {getStoredApiToken() && (
+              <button
+                type="button"
+                onClick={() => { setStoredApiToken(""); setTokenInput(""); }}
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs text-slate-300"
+              >
+                Clear
+              </button>
+            )}
+          </form>
+        )}
         {error && (
           <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs">
             {error}

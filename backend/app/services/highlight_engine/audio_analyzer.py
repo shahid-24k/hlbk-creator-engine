@@ -1,14 +1,16 @@
-"""Game-agnostic audio peak and transient analyzer (no microphone required)."""
+"""Game-agnostic audio peak and transient analyzer (streaming O(1) memory, no mic required)."""
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import numpy as np
 
 
 def analyze_audio_peaks(video_path: str, duration_sec: float) -> np.ndarray:
-    """Extract mono PCM via FFmpeg and compute normalized per-second audio excitement."""
+    """Stream mono PCM in 1s chunks via FFmpeg pipe so RAM stays constant regardless of VOD length."""
     total_secs = max(1, int(np.ceil(duration_sec)))
     sample_rate = 16000
+    chunk_bytes = sample_rate * 2  # 16-bit mono = 32,000 bytes/sec
 
     cmd = [
         "ffmpeg",
@@ -20,36 +22,51 @@ def analyze_audio_peaks(video_path: str, duration_sec: float) -> np.ndarray:
         "-f", "s16le",
         "pipe:1",
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, check=False, timeout=120)
-        if proc.returncode != 0 or not proc.stdout:
-            return np.zeros(total_secs, dtype=np.float32)
-    except Exception:
+    rms_list: list[float] = []
+    transient_list: list[float] = []
+
+    # Use a temporary file for stderr so FFmpeg can never block on a full OS stderr pipe
+    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file)
+        try:
+            assert proc.stdout is not None
+            while len(rms_list) < total_secs + 60:
+                raw = proc.stdout.read(chunk_bytes)
+                if not raw:
+                    break
+                usable = len(raw) - (len(raw) % 2)
+                if usable <= 0:
+                    break
+                chunk = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+                rms = float(np.sqrt(np.mean(chunk ** 2)))
+                peak = float(np.max(np.abs(chunk)))
+                rms_list.append(rms)
+                transient_list.append(max(0.0, peak - rms))
+            proc.stdout.close()
+            rc = proc.wait(timeout=30)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+
+        if rc != 0:
+            stderr_file.seek(0)
+            err_msg = stderr_file.read().decode("utf-8", errors="replace").strip()
+            if "does not contain any stream" in err_msg:
+                return np.zeros(total_secs, dtype=np.float32)
+            raise RuntimeError(f"FFmpeg audio extraction failed (exit {rc}): {err_msg[-400:]}")
+
+    if not rms_list:
         return np.zeros(total_secs, dtype=np.float32)
 
-    samples = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    if samples.size == 0:
-        return np.zeros(total_secs, dtype=np.float32)
+    rms_per_sec = np.array(rms_list[:total_secs], dtype=np.float32)
+    transient_per_sec = np.array(transient_list[:total_secs], dtype=np.float32)
+    if rms_per_sec.size < total_secs:
+        pad = total_secs - rms_per_sec.size
+        rms_per_sec = np.pad(rms_per_sec, (0, pad))
+        transient_per_sec = np.pad(transient_per_sec, (0, pad))
 
-    rms_per_sec = np.zeros(total_secs, dtype=np.float32)
-    transient_per_sec = np.zeros(total_secs, dtype=np.float32)
-
-    for s in range(total_secs):
-        start = s * sample_rate
-        end = min(samples.size, (s + 1) * sample_rate)
-        if start >= samples.size:
-            break
-        chunk = samples[start:end]
-        if chunk.size == 0:
-            continue
-        rms = float(np.sqrt(np.mean(chunk ** 2)))
-        peak = float(np.max(np.abs(chunk)))
-        rms_per_sec[s] = rms
-        transient_per_sec[s] = max(0.0, peak - rms)
-
-    # Combine sustained loudness + sudden sound transients
     combined = (0.65 * rms_per_sec) + (0.35 * transient_per_sec)
-    # Emphasize spikes above baseline median
     baseline = float(np.median(combined))
     delta = np.maximum(0.0, combined - baseline * 0.85)
     max_val = float(np.max(delta))
