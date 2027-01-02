@@ -103,6 +103,28 @@ class SettingsUpdateRequest(BaseModel):
     auto_compilation: bool | None = None
 
 
+def require_api_auth(request: Request) -> None:
+    """Require Bearer API_AUTH_TOKEN on protected routes; fail closed in production if unset."""
+    import hmac
+
+    s = get_settings()
+    expected = (s.api_auth_token or "").strip()
+    if not expected:
+        if s.app_env == "production":
+            raise HTTPException(
+                status_code=503,
+                detail="API_AUTH_TOKEN is not configured in production",
+            )
+        return
+
+    auth_header = request.headers.get("authorization", "")
+    provided = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    if not provided and request.url.path == "/api/streams/rtmp-webhook":
+        provided = request.query_params.get("token", "").strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing API_AUTH_TOKEN")
+
+
 @app.get("/api/health")
 def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
     workers = db.scalars(select(WorkerHeartbeat).order_by(desc(WorkerHeartbeat.last_seen_at))).all()
@@ -127,7 +149,7 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
-@app.get("/api/overview")
+@app.get("/api/overview", dependencies=[Depends(require_api_auth)])
 async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     twitch = TwitchClient()
     yt = YouTubeClient()
@@ -173,7 +195,7 @@ async def get_overview(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
-@app.get("/api/streams")
+@app.get("/api/streams", dependencies=[Depends(require_api_auth)])
 def list_streams(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(StreamSession).order_by(desc(StreamSession.created_at)).limit(50)).all()
     return [
@@ -216,7 +238,7 @@ def _validate_safe_media_path(raw_path: str) -> Path:
     return candidate
 
 
-@app.post("/api/streams/ingest")
+@app.post("/api/streams/ingest", dependencies=[Depends(require_api_auth)])
 def ingest_stream(req: StreamIngestRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     safe_path = _validate_safe_media_path(req.source_path)
 
@@ -249,7 +271,7 @@ def ingest_stream(req: StreamIngestRequest, db: Session = Depends(get_db)) -> di
 _ALLOWED_VIDEO_EXTS = {".mp4", ".mkv", ".flv", ".mov", ".avi", ".webm"}
 
 
-@app.post("/api/streams/upload")
+@app.post("/api/streams/upload", dependencies=[Depends(require_api_auth)])
 async def upload_stream_file(
     file: UploadFile = File(...),
     title: str = Form("Uploaded Gameplay"),
@@ -286,7 +308,7 @@ async def upload_stream_file(
     return {"stream_id": stream.id, "job_id": job.id, "file_path": str(dest)}
 
 
-@app.post("/api/streams/{stream_id}/analyze")
+@app.post("/api/streams/{stream_id}/analyze", dependencies=[Depends(require_api_auth)])
 def trigger_analyze(stream_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     stream = db.get(StreamSession, stream_id)
     if not stream:
@@ -302,7 +324,7 @@ def trigger_analyze(stream_id: int, db: Session = Depends(get_db)) -> dict[str, 
     return {"job_id": job.id, "status": job.status}
 
 
-@app.post("/api/streams/rtmp-webhook")
+@app.post("/api/streams/rtmp-webhook", dependencies=[Depends(require_api_auth)])
 def rtmp_record_done_webhook(
     path: str = Form(...),
     name: str = Form("hlbk_stream"),
@@ -331,7 +353,7 @@ def rtmp_record_done_webhook(
     return {"stream_id": stream.id, "job_id": job.id}
 
 
-@app.post("/api/twitch/sync-vods")
+@app.post("/api/twitch/sync-vods", dependencies=[Depends(require_api_auth)])
 def trigger_twitch_vod_sync(limit: int = 3, db: Session = Depends(get_db)) -> dict[str, Any]:
     """Queue a cloud worker job to poll & download recent Twitch VODs for hlbk_24k."""
     job = JobQueueManager.enqueue(
@@ -340,6 +362,7 @@ def trigger_twitch_vod_sync(limit: int = 3, db: Session = Depends(get_db)) -> di
         payload={"limit": limit},
         idempotency_key=f"sync_twitch_vods_{limit}",
         priority=3,
+        allow_requeue_completed=True,
     )
     db.commit()
     return {"job_id": job.id, "status": job.status}
@@ -398,7 +421,7 @@ async def twitch_eventsub_webhook(request: Request, db: Session = Depends(get_db
     return {"received": True}
 
 
-@app.get("/api/webhooks/twitch-eventsub/status")
+@app.get("/api/webhooks/twitch-eventsub/status", dependencies=[Depends(require_api_auth)])
 async def twitch_eventsub_status() -> dict[str, Any]:
     """Return non-sensitive Twitch EventSub subscription status."""
     twitch = TwitchClient()
@@ -412,7 +435,7 @@ async def twitch_eventsub_status() -> dict[str, Any]:
     return {"secret_configured": secret_set, "subscriptions": offline_subs}
 
 
-@app.post("/api/webhooks/twitch-eventsub/register")
+@app.post("/api/webhooks/twitch-eventsub/register", dependencies=[Depends(require_api_auth)])
 async def register_twitch_eventsub(
     broadcaster_user_id: str = "1623413145",
     callback_url: str = "https://hlbk-creator-engine-api.onrender.com/api/webhooks/twitch-eventsub",
@@ -440,7 +463,7 @@ async def register_twitch_eventsub(
         raise HTTPException(status_code=502, detail=f"Twitch EventSub registration failed: {type(exc).__name__}")
 
 
-@app.get("/api/highlights")
+@app.get("/api/highlights", dependencies=[Depends(require_api_auth)])
 def list_highlights(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(Highlight).order_by(desc(Highlight.score)).limit(100)).all()
     return [
@@ -463,7 +486,7 @@ def list_highlights(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     ]
 
 
-@app.get("/api/clips")
+@app.get("/api/clips", dependencies=[Depends(require_api_auth)])
 def list_clips(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(GeneratedClip).order_by(desc(GeneratedClip.created_at)).limit(100)).all()
     storage_root = Path(settings.storage_root).resolve()
@@ -513,7 +536,7 @@ def list_clips(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     ]
 
 
-@app.post("/api/clips/{clip_id}/approve")
+@app.post("/api/clips/{clip_id}/approve", dependencies=[Depends(require_api_auth)])
 def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(get_db)) -> dict[str, Any]:
     clip = db.get(GeneratedClip, clip_id)
     if not clip:
@@ -548,7 +571,7 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
     }
 
 
-@app.post("/api/clips/{clip_id}/reject")
+@app.post("/api/clips/{clip_id}/reject", dependencies=[Depends(require_api_auth)])
 def reject_clip(clip_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     clip = db.get(GeneratedClip, clip_id)
     if not clip:
@@ -558,7 +581,7 @@ def reject_clip(clip_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     return {"clip_id": clip.id, "approval_status": "rejected"}
 
 
-@app.get("/api/publish-jobs")
+@app.get("/api/publish-jobs", dependencies=[Depends(require_api_auth)])
 def list_publish_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(PublishJob).order_by(desc(PublishJob.created_at)).limit(100)).all()
     return [
@@ -578,7 +601,7 @@ def list_publish_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     ]
 
 
-@app.get("/api/jobs")
+@app.get("/api/jobs", dependencies=[Depends(require_api_auth)])
 def list_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     rows = db.scalars(select(BackgroundJob).order_by(desc(BackgroundJob.created_at)).limit(100)).all()
     return [
@@ -597,7 +620,7 @@ def list_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     ]
 
 
-@app.post("/api/jobs/{job_id}/retry")
+@app.post("/api/jobs/{job_id}/retry", dependencies=[Depends(require_api_auth)])
 def retry_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     job = db.get(BackgroundJob, job_id)
     if not job:
@@ -609,7 +632,7 @@ def retry_job(job_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
     return {"job_id": job.id, "status": job.status}
 
 
-@app.post("/api/worker/tick")
+@app.post("/api/worker/tick", dependencies=[Depends(require_api_auth)])
 def trigger_worker_tick() -> dict[str, Any]:
     """Process one queued job synchronously (useful for single-node/dev runs)."""
     worked = run_once("api-inline-worker")
@@ -621,7 +644,7 @@ class DestinationConfigRequest(BaseModel):
     enabled: bool | None = None
 
 
-@app.get("/api/streaming/status")
+@app.get("/api/streaming/status", dependencies=[Depends(require_api_auth)])
 async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     ms = MultistreamManager()
     twitch = TwitchClient()
@@ -642,7 +665,7 @@ async def streaming_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
-@app.post("/api/streaming/youtube/setup-dual")
+@app.post("/api/streaming/youtube/setup-dual", dependencies=[Depends(require_api_auth)])
 async def setup_youtube_dual_broadcasts(
     title: str = "HLBK_24K Live Gameplay",
     db: Session = Depends(get_db),
@@ -662,7 +685,7 @@ class RestreamConfigRequest(BaseModel):
     apply_to_obs: bool = True
 
 
-@app.post("/api/streaming/restream")
+@app.post("/api/streaming/restream", dependencies=[Depends(require_api_auth)])
 async def configure_restream_ingest(
     req: RestreamConfigRequest,
     db: Session = Depends(get_db),
@@ -699,7 +722,7 @@ async def configure_restream_ingest(
     }
 
 
-@app.post("/api/streaming/destinations/{dest_id}")
+@app.post("/api/streaming/destinations/{dest_id}", dependencies=[Depends(require_api_auth)])
 def configure_streaming_destination(
     dest_id: str,
     req: DestinationConfigRequest,
@@ -740,7 +763,7 @@ def configure_streaming_destination(
     return {"updated": True, "destination": dest.to_dict()}
 
 
-@app.post("/api/streaming/obs/start")
+@app.post("/api/streaming/obs/start", dependencies=[Depends(require_api_auth)])
 async def obs_start() -> dict[str, Any]:
     if get_settings().dev_safe_mode:
         raise HTTPException(
@@ -753,7 +776,7 @@ async def obs_start() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"OBS unavailable: {exc}")
 
 
-@app.post("/api/streaming/obs/stop")
+@app.post("/api/streaming/obs/stop", dependencies=[Depends(require_api_auth)])
 async def obs_stop() -> dict[str, Any]:
     try:
         return await dispatch_obs_command("stop_stream")
@@ -791,7 +814,7 @@ async def obs_bridge_websocket(websocket: WebSocket) -> None:
         await obs_bridge_hub.unregister(websocket)
 
 
-@app.post("/api/settings")
+@app.post("/api/settings", dependencies=[Depends(require_api_auth)])
 def update_settings(req: SettingsUpdateRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     updates = {}
     if req.publishing_mode in ("approval", "autonomous"):
@@ -812,14 +835,14 @@ def update_settings(req: SettingsUpdateRequest, db: Session = Depends(get_db)) -
     return {"updated": updates}
 
 
-@app.post("/api/storage/cleanup")
+@app.post("/api/storage/cleanup", dependencies=[Depends(require_api_auth)])
 def cleanup_storage(db: Session = Depends(get_db)) -> dict[str, Any]:
     res = StorageManager.cleanup_temp_files(db=db, max_age_hours=0)
     db.commit()
     return res
 
 
-@app.get("/api/logs")
+@app.get("/api/logs", dependencies=[Depends(require_api_auth)])
 def get_logs(level: str | None = None, db: Session = Depends(get_db)) -> list[dict[str, Any]]:
     stmt = select(SystemLog).order_by(desc(SystemLog.created_at)).limit(150)
     if level:
@@ -851,7 +874,7 @@ def _prune_oauth_states() -> None:
         _OAUTH_STATES.pop(k, None)
 
 
-@app.get("/api/auth/twitch/login")
+@app.get("/api/auth/twitch/login", dependencies=[Depends(require_api_auth)])
 def twitch_oauth_login() -> dict[str, str]:
     """Generate a Twitch OAuth2 authorization URL with TTL-bounded CSRF state."""
     import secrets
@@ -903,7 +926,7 @@ async def twitch_oauth_callback(
     return {"connected": True, "channel": settings.twitch_channel, "scopes": token_data.get("scope", [])}
 
 
-@app.get("/api/auth/youtube/login")
+@app.get("/api/auth/youtube/login", dependencies=[Depends(require_api_auth)])
 def youtube_oauth_login() -> dict[str, str]:
     """Generate a Google OAuth 2.0 authorization URL with TTL-bounded CSRF state."""
     import secrets
@@ -974,7 +997,7 @@ async def youtube_oauth_callback(
     }
 
 
-@app.get("/api/setup/status")
+@app.get("/api/setup/status", dependencies=[Depends(require_api_auth)])
 async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     """First-time setup wizard status for Twitch, YouTube, OBS, and Cloud RTMP."""
     twitch = TwitchClient()
@@ -1020,7 +1043,7 @@ async def setup_status(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
-@app.post("/api/system/run-safe-e2e-test")
+@app.post("/api/system/run-safe-e2e-test", dependencies=[Depends(require_api_auth)])
 def run_safe_e2e_test(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Run a guaranteed non-publishing end-to-end pipeline test with a synthetic sample clip."""
     import subprocess

@@ -29,6 +29,7 @@ class JobQueueManager:
         priority: int = 5,
         max_attempts: int | None = None,
         delay_seconds: int = 0,
+        allow_requeue_completed: bool = False,
     ) -> BackgroundJob:
         settings = get_settings()
         run_at = utcnow() + timedelta(seconds=max(0, delay_seconds))
@@ -36,9 +37,11 @@ class JobQueueManager:
             select(BackgroundJob).where(BackgroundJob.idempotency_key == idempotency_key)
         )
         if existing:
-            if existing.status in ("queued", "running", "completed"):
+            if existing.status in ("queued", "running"):
                 return existing
-            # Allow re-queueing previously failed/dead-letter jobs if explicitly requested
+            if existing.status == "completed" and not allow_requeue_completed:
+                return existing
+            # Re-queue failed/dead-letter jobs, or completed jobs when allow_requeue_completed=True
             existing.status = "queued"
             existing.attempts = 0
             existing.last_error = None

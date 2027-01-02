@@ -12,10 +12,11 @@ jobs:
       - name: Trigger Twitch VOD sync and worker tick on Render Free API
         env:
           API_URL: ${{ secrets.HLBK_API_URL }}
+          API_AUTH_TOKEN: ${{ secrets.API_AUTH_TOKEN }}
         run: |
           if [ -z "$API_URL" ]; then
             echo "HLBK_API_URL secret not set; skipping."
             exit 0
           fi
-          curl -fsS -X POST "${API_URL}/api/twitch/sync-vods?limit=3"
-          curl -fsS -X POST "${API_URL}/api/worker/tick"
+          curl -fsS -X POST -H "Authorization: Bearer ${API_AUTH_TOKEN}" "${API_URL}/api/twitch/sync-vods?limit=3"
+          curl -fsS -X POST -H "Authorization: Bearer ${API_AUTH_TOKEN}" "${API_URL}/api/worker/tick"

@@ -657,3 +657,95 @@ def test_twitch_vod_clip_creation_and_youtube_paired_dual_live(monkeypatch):
 
     with session_scope() as db:
         assert YouTubeLiveManager._has_vertical_encoder_key(db) is True
+
+
+def test_api_auth_fail_closed_public_routes_and_sync_vods_requeue(monkeypatch):
+    """Verify API_AUTH_TOKEN enforcement, production fail-closed, public routes, and sync_twitch_vods re-queue."""
+    from app.config import get_settings
+
+    s = get_settings()
+    client = TestClient(app)
+
+    # 1. Production fail-closed when API_AUTH_TOKEN is unset
+    monkeypatch.setattr(s, "app_env", "production")
+    monkeypatch.setattr(s, "api_auth_token", "")
+    assert client.get("/api/health").status_code == 200  # Health stays public
+    assert client.get("/api/logs").status_code == 503
+    assert client.get("/api/auth/twitch/login").status_code == 503
+
+    # 2. When API_AUTH_TOKEN is set: reject missing/wrong Bearer, allow valid Bearer
+    monkeypatch.setattr(s, "api_auth_token", "super-secret-api-token-123")
+    assert client.get("/api/logs").status_code == 401
+    assert client.post("/api/streams/rtmp-webhook", data={"path": "x"}).status_code == 401
+    assert client.get("/api/auth/youtube/login").status_code == 401
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/auth/twitch/callback?error=denied").status_code == 400  # Public callback (not 401)
+    assert client.get("/api/auth/youtube/callback?error=denied").status_code == 400  # Public callback (not 401)
+
+    auth_hdr = {"Authorization": "Bearer super-secret-api-token-123"}
+    assert client.get("/api/logs", headers=auth_hdr).status_code == 200
+
+    # 3. sync_twitch_vods: concurrent duplicates blocked, completed job re-queues cleanly
+    monkeypatch.setattr(s, "app_env", "development")
+    monkeypatch.setattr(s, "api_auth_token", "")
+    r1 = client.post("/api/twitch/sync-vods?limit=3")
+    assert r1.status_code == 200
+    jid = r1.json()["job_id"]
+    r2 = client.post("/api/twitch/sync-vods?limit=3")
+    assert r2.json()["job_id"] == jid  # Concurrent queued duplicate blocked
+
+    with session_scope() as db:
+        JobQueueManager.complete(db, jid, {"synced_stream_ids": []})
+
+    r3 = client.post("/api/twitch/sync-vods?limit=3")
+    assert r3.status_code == 200
+    assert r3.json()["job_id"] == jid
+    assert r3.json()["status"] == "queued"
+
+
+def test_all_non_public_app_routes_require_api_auth_token(monkeypatch):
+    """Loop over every route in app.routes and verify non-public routes reject unauthenticated requests."""
+    from fastapi.routing import APIRoute
+    from app.config import get_settings
+
+    s = get_settings()
+    monkeypatch.setattr(s, "api_auth_token", "route-sweep-secret-token")
+    client = TestClient(app)
+
+    public_allowlist = {
+        "/api/health",
+        "/api/auth/twitch/callback",
+        "/api/auth/youtube/callback",
+        "/api/webhooks/twitch-eventsub",
+        "/openapi.json",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+    }
+
+    checked = 0
+    for route in app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        if route.path in public_allowlist:
+            continue
+        # Replace path params like {stream_id} or {dest_id} with dummy values
+        test_path = route.path.replace("{stream_id}", "999").replace("{clip_id}", "999").replace("{job_id}", "999").replace("{dest_id}", "twitch")
+        for method in route.methods:
+            if method in ("HEAD", "OPTIONS"):
+                continue
+            resp = client.request(method, test_path)
+            assert resp.status_code == 401, f"Route {method} {route.path} returned {resp.status_code} instead of 401"
+            checked += 1
+
+    assert checked >= 20
+
+
+def test_audio_analyzer_raises_on_ffmpeg_failure(tmp_path: Path):
+    """Confirm audio_analyzer raises RuntimeError on invalid/corrupt input instead of failing silently."""
+    from app.services.highlight_engine.audio_analyzer import analyze_audio_peaks
+
+    bad_file = tmp_path / "corrupt.mp4"
+    bad_file.write_bytes(b"not a valid video file")
+    with pytest.raises(RuntimeError, match="FFmpeg audio extraction failed"):
+        analyze_audio_peaks(str(bad_file), 10.0)

@@ -13,5 +13,11 @@ else
   export YOUTUBE_PUSH_LINE="# YouTube stream key not configured"
 fi
 
-envsubst '${TWITCH_PUSH_LINE} ${YOUTUBE_PUSH_LINE}' < /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
+if [ -n "$API_AUTH_TOKEN" ]; then
+  export RTMP_WEBHOOK_QUERY="?token=${API_AUTH_TOKEN}"
+else
+  export RTMP_WEBHOOK_QUERY=""
+fi
+
+envsubst '${TWITCH_PUSH_LINE} ${YOUTUBE_PUSH_LINE} ${RTMP_WEBHOOK_QUERY}' < /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
 exec nginx -g 'daemon off;'
