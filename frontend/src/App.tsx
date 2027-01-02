@@ -1431,6 +1431,25 @@ export default function App() {
           </>
         )}
       </main>
+      <footer className="max-w-7xl mx-auto px-6 py-4 border-t border-white/10 text-xs text-slate-400 flex flex-wrap items-center justify-between gap-3">
+        <span>Uploads via YouTube API Services</span>
+        <div className="flex items-center gap-4">
+          <a href="/privacy" className="hover:text-slate-200 underline underline-offset-2">
+            Privacy Policy
+          </a>
+          <a href="/terms" className="hover:text-slate-200 underline underline-offset-2">
+            Terms of Service
+          </a>
+          <a
+            href="https://www.youtube.com/t/terms"
+            target="_blank"
+            rel="noreferrer"
+            className="hover:text-slate-200 underline underline-offset-2"
+          >
+            YouTube Terms of Service
+          </a>
+        </div>
+      </footer>
     </div>
   );
 }
