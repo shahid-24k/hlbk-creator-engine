@@ -1217,3 +1217,115 @@ def test_publish_json_decode_error_and_twitch_empty_2xx_manual_review(monkeypatc
     assert resp2.status_code == 200
     run_once("tw-empty-reapprove-worker")
     assert tw_post_calls["n"] == 1
+
+
+def test_resolve_manual_review_actions_concurrency_and_dismiss_blocks_reapproval(monkeypatch, tmp_path):
+    """Phase A: mark_published, retry_publish, dismiss, 409 on non-manual_review, and concurrent resolve safety."""
+    import concurrent.futures
+    import uuid
+    from fastapi.testclient import TestClient
+    from app.config import get_settings
+    from app.database import session_scope
+    from app.main import app
+    from app.models import GeneratedClip, PublishJob, StreamSession
+    from app.services.integrations.youtube_client import YouTubeClient
+    from app.worker import run_once
+
+    s = get_settings()
+    monkeypatch.setattr(s, "dev_safe_mode", False)
+    monkeypatch.setattr(s, "api_auth_token", "test-secret-token")
+
+    clip_file = tmp_path / "p2_resolve.mp4"
+    clip_file.write_bytes(b"fake-mp4")
+    uid = uuid.uuid4().hex[:8]
+
+    with session_scope() as db:
+        st = StreamSession(external_id=f"twitch_vod_res_{uid}", title="SR", game_title="G", source_type="twitch_vod", source_path=str(clip_file))
+        db.add(st)
+        db.flush()
+        clips = []
+        for idx in range(3):
+            c = GeneratedClip(
+                stream_id=st.id, format_type="short_9_16", duration_sec=15.0,
+                file_path=str(clip_file), content_hash=f"res_{idx}_{uid}", title=f"CR{idx}",
+                description="D", pinned_comment="P", approval_status="approved", publish_status="manual_review",
+            )
+            db.add(c)
+            clips.append(c)
+        db.flush()
+        pjs = []
+        for c in clips:
+            pj = PublishJob(clip_id=c.id, platform="youtube", status="manual_review", error_message="ambiguous")
+            db.add(pj)
+            pjs.append(pj)
+        db.flush()
+        c_mark_id, c_retry_id, c_dismiss_id = [c.id for c in clips]
+        pj_mark_id, pj_retry_id, pj_dismiss_id = [p.id for p in pjs]
+
+    headers = {"Authorization": "Bearer test-secret-token"}
+    client = TestClient(app)
+
+    yt_calls = {"n": 0}
+    async def _yt_ok(*a, **kw):
+        yt_calls["n"] += 1
+        return {
+            "simulated": False, "status": "published", "external_video_id": "yt_res_1",
+            "external_url": "https://youtube.com/watch?v=yt_res_1", "pinned_comment_posted": True, "quota_cost": 1650,
+        }
+
+    monkeypatch.setattr(YouTubeClient, "upload_video", _yt_ok)
+
+    # 1. mark_published -> status='published', saves URL/ID, 409 on second resolve
+    r_mark = client.post(
+        f"/api/publish-jobs/{pj_mark_id}/resolve",
+        headers=headers,
+        json={"resolution": "mark_published", "external_url": "https://youtube.com/watch?v=manual1", "external_video_id": "manual1"},
+    )
+    assert r_mark.status_code == 200
+    assert r_mark.json()["status"] == "published"
+    r_mark_again = client.post(
+        f"/api/publish-jobs/{pj_mark_id}/resolve",
+        headers=headers,
+        json={"resolution": "retry_publish"},
+    )
+    assert r_mark_again.status_code == 409
+    with session_scope() as db:
+        pj = db.get(PublishJob, pj_mark_id)
+        assert pj.external_url == "https://youtube.com/watch?v=manual1"
+        assert pj.external_video_id == "manual1"
+
+    # 2. dismiss -> blocks later uploads on re-approval
+    r_dis = client.post(
+        f"/api/publish-jobs/{pj_dismiss_id}/resolve",
+        headers=headers,
+        json={"resolution": "dismiss"},
+    )
+    assert r_dis.status_code == 200
+    assert r_dis.json()["status"] == "dismissed"
+    r_reapprove = client.post(f"/api/clips/{c_dismiss_id}/approve", headers=headers)
+    assert r_reapprove.status_code == 200
+    assert r_reapprove.json()["publish_job_id"] is None
+    run_once("dismiss-check-worker")
+    assert yt_calls["n"] == 0
+
+    # 3. Concurrent retry_publish resolves -> one 200, one 409, publishes only once
+    def _resolve_retry():
+        with TestClient(app) as tc:
+            return tc.post(
+                f"/api/publish-jobs/{pj_retry_id}/resolve",
+                headers=headers,
+                json={"resolution": "retry_publish"},
+            )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_resolve_retry)
+        f2 = pool.submit(_resolve_retry)
+        res1, res2 = f1.result(), f2.result()
+
+    codes = sorted([res1.status_code, res2.status_code])
+    assert codes == [200, 409]
+    run_once("retry-resolve-worker")
+    assert yt_calls["n"] == 1
+    with session_scope() as db:
+        pj = db.get(PublishJob, pj_retry_id)
+        assert pj.status == "published"

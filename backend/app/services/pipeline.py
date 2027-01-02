@@ -331,6 +331,8 @@ def _begin_publish_attempt(db: Session, clip: GeneratedClip, platform: str) -> t
             return None, {"manual_review": True, "publish_job_id": r.id, "status": "manual_review"}
         if r.status == "manual_review":
             return None, {"manual_review": True, "publish_job_id": r.id, "status": "manual_review"}
+        if r.status == "dismissed":
+            return None, {"dismissed": True, "publish_job_id": r.id, "status": "dismissed"}
 
     # Reuse a retryable row (failed / skipped_safe_mode) or create a new PublishJob
     pub_job = next((r for r in rows if r.status in _RETRYABLE_PUBLISH_STATUSES), None)

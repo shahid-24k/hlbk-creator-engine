@@ -42,6 +42,7 @@ Because Render Free has 512 MB RAM and an ephemeral filesystem, manual video upl
 ### Separate OAuth Grant (Drive-Only Runner Token)
 - **Verification against Google OAuth 2.0 docs:** Google's official OAuth 2.0 Web Server documentation (`https://developers.google.com/identity/protocols/oauth2/web-server#offline`) for `POST https://oauth2.googleapis.com/token` with `grant_type=refresh_token` documents **only** `client_id`, `client_secret`, `refresh_token`, and `grant_type`. Google does **not** document refresh-time downscoping via a `scope` parameter.
 - **Design decision:** Use a **separate OAuth grant** for Google Drive (`gdrive_refresh_token` in `EngineSetting`, separate from `youtube_refresh_token`), authorized via `/api/auth/gdrive/login` and `/api/auth/gdrive/callback` with **only** `https://www.googleapis.com/auth/drive.file`.
+- The Drive OAuth flow must **not** set `include_granted_scopes`, and Phase B must verify the returned `scope` is `drive.file` only.
 - Consequently, when Render refreshes `gdrive_refresh_token` for `/api/worker/gha-claim`, the resulting 1-hour `access_token` sent to GHA is **strictly Drive-only** (`drive.file`) and has **zero** YouTube upload or comment permissions.
 
 ### App-Created Folder & Privacy

@@ -946,7 +946,51 @@ export default function App() {
                             </span>
                           </td>
                           <td>{p.pinned_comment_posted ? "Posted" : "Pending/Safe"}</td>
-                          <td className="text-slate-400">{p.external_url || p.error_message || "—"}</td>
+                          <td className="text-slate-400">
+                            {p.status === "manual_review" ? (
+                              <div className="space-y-1.5 py-1">
+                                <div className="text-amber-300/90 text-[11px]">
+                                  {p.error_message || "Verify on platform before retrying."}
+                                </div>
+                                <div className="flex flex-wrap gap-1.5">
+                                  <button
+                                    onClick={async () => {
+                                      const url = window.prompt("Optional: paste the published YouTube/Twitch URL (or leave blank):", "") ?? undefined;
+                                      await api.resolvePublishJob(p.id, {
+                                        resolution: "mark_published",
+                                        external_url: url?.trim() || undefined,
+                                      });
+                                      await loadAll();
+                                    }}
+                                    className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-[11px]"
+                                  >
+                                    Confirm Published
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      if (!window.confirm(`Confirm you checked ${p.platform} and this clip was NOT published?`)) return;
+                                      await api.resolvePublishJob(p.id, { resolution: "retry_publish" });
+                                      await loadAll();
+                                    }}
+                                    className="px-2 py-1 rounded bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/30 text-amber-300 text-[11px]"
+                                  >
+                                    Not Published — Retry
+                                  </button>
+                                  <button
+                                    onClick={async () => {
+                                      await api.resolvePublishJob(p.id, { resolution: "dismiss" });
+                                      await loadAll();
+                                    }}
+                                    className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-[11px]"
+                                  >
+                                    Dismiss
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              p.external_url || p.error_message || "—"
+                            )}
+                          </td>
                         </tr>
                       ))}
                       {publishJobs.length === 0 && (

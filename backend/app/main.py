@@ -4,9 +4,10 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 # Ensure backend/ is on sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -549,14 +550,14 @@ def approve_clip(clip_id: int, auto_publish: bool = True, db: Session = Depends(
             select(PublishJob).where(
                 PublishJob.clip_id == clip.id,
                 PublishJob.platform == "youtube",
-                PublishJob.status.in_(["published", "uploading", "manual_review"]),
+                PublishJob.status.in_(["published", "uploading", "manual_review", "dismissed"]),
             )
         )
         tw_blocked = db.scalar(
             select(PublishJob).where(
                 PublishJob.clip_id == clip.id,
                 PublishJob.platform == "twitch",
-                PublishJob.status.in_(["published", "uploading", "manual_review"]),
+                PublishJob.status.in_(["published", "uploading", "manual_review", "dismissed"]),
             )
         )
         if not yt_blocked or not tw_blocked:
@@ -618,6 +619,99 @@ def list_publish_jobs(db: Session = Depends(get_db)) -> list[dict[str, Any]]:
         }
         for p in rows
     ]
+
+
+_RESOLVE_LOCKS: dict[int, threading.Lock] = {}
+_RESOLVE_LOCKS_GUARD = threading.Lock()
+
+
+def _get_resolve_lock(publish_job_id: int) -> threading.Lock:
+    with _RESOLVE_LOCKS_GUARD:
+        lock = _RESOLVE_LOCKS.get(publish_job_id)
+        if lock is None:
+            lock = threading.Lock()
+            _RESOLVE_LOCKS[publish_job_id] = lock
+        return lock
+
+
+class ResolvePublishJobRequest(BaseModel):
+    resolution: Literal["mark_published", "retry_publish", "dismiss"]
+    external_url: str | None = None
+    external_video_id: str | None = None
+
+
+@app.post("/api/publish-jobs/{publish_job_id}/resolve", dependencies=[Depends(require_api_auth)])
+def resolve_publish_job(
+    publish_job_id: int,
+    req: ResolvePublishJobRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    with _get_resolve_lock(publish_job_id):
+        stmt = select(PublishJob).where(PublishJob.id == publish_job_id)
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        pub_job = db.scalar(stmt)
+        if not pub_job:
+            raise HTTPException(status_code=404, detail="PublishJob not found")
+        if pub_job.status != "manual_review":
+            raise HTTPException(
+                status_code=409,
+                detail=f"PublishJob #{publish_job_id} is '{pub_job.status}', expected 'manual_review'",
+            )
+
+        clip = db.get(GeneratedClip, pub_job.clip_id)
+        if not clip:
+            raise HTTPException(status_code=404, detail="Parent GeneratedClip not found")
+
+        enqueued_job_id: int | None = None
+        if req.resolution == "mark_published":
+            pub_job.status = "published"
+            pub_job.error_message = None
+            if req.external_url:
+                pub_job.external_url = req.external_url.strip()[:500]
+            if req.external_video_id:
+                pub_job.external_video_id = req.external_video_id.strip()[:120]
+            clip.publish_status = "published"
+        elif req.resolution == "retry_publish":
+            pub_job.status = "failed"
+            pub_job.error_message = None
+            if clip.approval_status == "approved":
+                clip.publish_status = "queued"
+                job_type = "publish_youtube" if pub_job.platform == "youtube" else "publish_twitch"
+                prefix = "publish_yt_clip_" if pub_job.platform == "youtube" else "publish_tw_clip_"
+                prio = 4 if pub_job.platform == "youtube" else 5
+                job = JobQueueManager.enqueue(
+                    db,
+                    job_type=job_type,
+                    payload={"clip_id": clip.id},
+                    idempotency_key=f"{prefix}{clip.id}",
+                    priority=prio,
+                    allow_requeue_completed=True,
+                )
+                enqueued_job_id = job.id
+            else:
+                clip.publish_status = "ready"
+        elif req.resolution == "dismiss":
+            pub_job.status = "dismissed"
+            pub_job.error_message = "Dismissed after manual review"
+            clip.publish_status = "dismissed"
+
+        log_event(
+            db,
+            "INFO",
+            "publish_review",
+            f"Resolved PublishJob #{pub_job.id} ({pub_job.platform}) via {req.resolution}",
+            {"publish_job_id": pub_job.id, "clip_id": clip.id, "resolution": req.resolution},
+        )
+        db.commit()
+        return {
+            "publish_job_id": pub_job.id,
+            "clip_id": clip.id,
+            "platform": pub_job.platform,
+            "status": pub_job.status,
+            "resolution": req.resolution,
+            "enqueued_job_id": enqueued_job_id,
+        }
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_api_auth)])

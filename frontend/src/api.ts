@@ -73,6 +73,16 @@ export const api = {
   retryJob: (jobId: number) =>
     request<any>(`/api/jobs/${jobId}/retry`, { method: "POST" }),
 
+  resolvePublishJob: (
+    publishJobId: number,
+    payload: { resolution: "mark_published" | "retry_publish" | "dismiss"; external_url?: string; external_video_id?: string },
+  ) =>
+    request<any>(`/api/publish-jobs/${publishJobId}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
   workerTick: () =>
     request<any>("/api/worker/tick", { method: "POST" }),
 
